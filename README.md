@@ -376,8 +376,14 @@ scripts/                    End-to-end TLS test harness and certificate helpers
 
 ## Security, Governance & License
 
+* **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
+* **Cryptography Specification:** [CRYPTOGRAPHY.md](CRYPTOGRAPHY.md)
+* **Threat Model:** [THREAT_MODEL.md](THREAT_MODEL.md)
+* **Deployment Guide:** [DEPLOYMENT.md](DEPLOYMENT.md)
+* **Testing & Verification:** [TESTING.md](TESTING.md)
 * **Project & Security Scope:** [SCOPE.md](SCOPE.md)
 * **Security Policy & Private Vulnerability Reporting:** [SECURITY.md](SECURITY.md)
+* **Support:** [SUPPORT.md](SUPPORT.md)
 * **Contributing Guidelines:** [CONTRIBUTING.md](CONTRIBUTING.md)
 * **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 * **Changelog:** [CHANGELOG.md](CHANGELOG.md)
