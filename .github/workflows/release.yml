@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ==========================================
@@ -19,9 +19,10 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Install System Dependencies
         run: |
@@ -78,7 +79,7 @@ jobs:
           mv BlindVault-x86_64.AppImage BlindVault-Linux-x86_64.AppImage
 
       - name: Upload Linux Asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-appimage
           path: BlindVault-Linux-x86_64.AppImage
@@ -92,18 +93,19 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Setup Ninja
-        uses: ashutoshvarma/setup-ninja@v1.1
+        uses: ashutoshvarma/setup-ninja@93f8b9763516f1fb9b4d9840b12d844bee17791f # v1.1
 
       - name: Setup MSVC Developer Environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
 
       - name: Install Qt 6
-        uses: jurplel/install-qt-action@v3
+        uses: jurplel/install-qt-action@b3ea5275e37b734d027040e2c7fe7a10ea2ef946 # v3.3.0
         with:
           version: '6.5.3'
           host: 'windows'
@@ -111,7 +113,7 @@ jobs:
           arch: 'win64_msvc2019_64'
 
       - name: Setup vcpkg caching
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             C:/Users/runneradmin/AppData/Local/vcpkg/archives
@@ -145,7 +147,7 @@ jobs:
         run: cmake --build build --target BlindVault BlindVault_GUI --config Release
 
       - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '8.x'
 
@@ -195,7 +197,7 @@ jobs:
           Compress-Archive -Path dist\bin\* -DestinationPath BlindVault-Windows-x64.zip -Force
 
       - name: Upload Windows Assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-assets
           path: |
@@ -203,27 +205,47 @@ jobs:
             BlindVault-Windows-x64.zip
 
   # ==========================================
-  # JOB 3: Publish GitHub Release
+  # JOB 3: Publish GitHub Release + Provenance
   # ==========================================
   release:
     name: Create GitHub Release
     needs: [build-linux, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Download Linux Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-appimage
 
       - name: Download Windows Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: windows-assets
 
+      - name: Generate SHA-256 Checksums
+        run: |
+          sha256sum \
+            BlindVault-Linux-x86_64.AppImage \
+            BlindVault-Windows-x64.msi \
+            BlindVault-Windows-x64.zip > SHA256SUMS.txt
+
+      - name: Attest Build Provenance (SLSA)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d29409be # v2
+        with:
+          subject-path: |
+            BlindVault-Linux-x86_64.AppImage
+            BlindVault-Windows-x64.msi
+            BlindVault-Windows-x64.zip
+            SHA256SUMS.txt
+
       - name: Publish Release with Assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
           name: "BlindVault ${{ github.ref_name }}"
@@ -233,5 +255,6 @@ jobs:
             BlindVault-Linux-x86_64.AppImage
             BlindVault-Windows-x64.msi
             BlindVault-Windows-x64.zip
+            SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

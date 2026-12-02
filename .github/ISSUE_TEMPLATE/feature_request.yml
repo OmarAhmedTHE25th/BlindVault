@@ -1,0 +1,18 @@
+name: Feature Request
+description: Propose a new feature or enhancement for BlindVault
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: Describe the problem or workflow this feature addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Outline the desired behavior and any security or compatibility considerations.
+    validations:
+      required: true
