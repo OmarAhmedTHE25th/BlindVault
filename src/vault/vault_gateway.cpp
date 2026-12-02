@@ -363,6 +363,11 @@ AuditorQueryResult GatewayEngine::auditor_query(
     const std::string& expires_utc,
     const std::string& auditor_id) {
 
+    for (unsigned char c : auditor_id) {
+        if (c < 0x20 || c == 0x7f) {
+            throw std::invalid_argument("GatewayEngine: auditor_id contains control characters");
+        }
+    }
     quorum_gate_.reload_public_keys();
     AuditorQueryResult res;
     const std::string token = resolve_to_token(raw_or_token_identifier);
@@ -725,6 +730,11 @@ void GatewayEngine::rotate_master_kek(const vault_crypto::SecretKey& new_master_
 
 std::string GatewayEngine::resolve_to_token(const std::string& raw_or_token) {
     if (raw_or_token.rfind("TOK_", 0) == 0) {
+        for (unsigned char c : raw_or_token) {
+            if (c < 0x20 || c == 0x7f) {
+                throw std::invalid_argument("GatewayEngine: token contains control characters");
+            }
+        }
         return raw_or_token;
     }
     return token_vault_.tokenize(raw_or_token);

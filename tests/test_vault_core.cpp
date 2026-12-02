@@ -14,9 +14,13 @@
 #include <thread>
 #include <vector>
 #include <boost/asio.hpp>
+#include <boost/asio/ssl.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -2347,6 +2351,280 @@ TEST(VaultCrypto, Bvl3AtomicFileDecryptionEnforcesWindowsOwnerOnlyDacl) {
     verify_windows_owner_only_dacl(target);
 }
 #endif
+
+namespace {
+
+using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
+using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
+
+EvpPkeyPtr generate_ec_p256_key() {
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> pctx(
+        EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free);
+    if (!pctx || EVP_PKEY_keygen_init(pctx.get()) <= 0 ||
+        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx.get(), NID_X9_62_prime256v1) <= 0) {
+        throw std::runtime_error("test: failed initializing EC P-256 keygen");
+    }
+    EVP_PKEY* raw = nullptr;
+    if (EVP_PKEY_keygen(pctx.get(), &raw) <= 0 || !raw) {
+        throw std::runtime_error("test: failed generating EC P-256 key");
+    }
+    return EvpPkeyPtr(raw, &EVP_PKEY_free);
+}
+
+void add_x509_ext(X509* cert, X509* issuer, int nid, const char* value) {
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, cert, nullptr, nullptr, 0);
+    std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> ext(
+        X509V3_EXT_conf_nid(nullptr, &ctx, nid, value), &X509_EXTENSION_free);
+    if (!ext || X509_add_ext(cert, ext.get(), -1) != 1) {
+        throw std::runtime_error("test: failed adding X509 extension");
+    }
+}
+
+void write_pem_cert(const std::filesystem::path& path, X509* cert) {
+    BioPtr bio(BIO_new_file(path.string().c_str(), "wb"), &BIO_free);
+    if (!bio || PEM_write_bio_X509(bio.get(), cert) != 1) {
+        throw std::runtime_error("test: failed writing cert PEM");
+    }
+}
+
+void write_pem_key(const std::filesystem::path& path, EVP_PKEY* key) {
+    BioPtr bio(BIO_new_file(path.string().c_str(), "wb"), &BIO_free);
+    if (!bio || PEM_write_bio_PrivateKey(bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr) != 1) {
+        throw std::runtime_error("test: failed writing key PEM");
+    }
+}
+
+struct TestTlsPki {
+    std::filesystem::path ca_cert_path;
+    std::filesystem::path server_cert_path;
+    std::filesystem::path server_key_path;
+};
+
+TestTlsPki create_test_tls_pki(const TempDir& dir,
+                               const std::string& prefix,
+                               const std::string& common_name,
+                               const std::string& san_ext_value) {
+    auto ca_key = generate_ec_p256_key();
+    X509Ptr ca_cert(X509_new(), &X509_free);
+    X509_set_version(ca_cert.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(ca_cert.get()), 1);
+    X509_gmtime_adj(X509_getm_notBefore(ca_cert.get()), -60);
+    X509_gmtime_adj(X509_getm_notAfter(ca_cert.get()), 3600);
+    X509_set_pubkey(ca_cert.get(), ca_key.get());
+    X509_NAME* ca_name = X509_get_subject_name(ca_cert.get());
+    X509_NAME_add_entry_by_txt(ca_name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>("BlindVault Test CA"), -1, -1, 0);
+    X509_set_issuer_name(ca_cert.get(), ca_name);
+    add_x509_ext(ca_cert.get(), ca_cert.get(), NID_basic_constraints, "critical,CA:TRUE");
+    add_x509_ext(ca_cert.get(), ca_cert.get(), NID_key_usage, "critical,keyCertSign,cRLSign");
+    if (X509_sign(ca_cert.get(), ca_key.get(), EVP_sha256()) <= 0) {
+        throw std::runtime_error("test: failed signing CA cert");
+    }
+
+    auto srv_key = generate_ec_p256_key();
+    X509Ptr srv_cert(X509_new(), &X509_free);
+    X509_set_version(srv_cert.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(srv_cert.get()), 2);
+    X509_gmtime_adj(X509_getm_notBefore(srv_cert.get()), -60);
+    X509_gmtime_adj(X509_getm_notAfter(srv_cert.get()), 3600);
+    X509_set_pubkey(srv_cert.get(), srv_key.get());
+    X509_NAME* srv_name = X509_get_subject_name(srv_cert.get());
+    X509_NAME_add_entry_by_txt(srv_name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>(common_name.c_str()), -1, -1, 0);
+    X509_set_issuer_name(srv_cert.get(), ca_name);
+    add_x509_ext(srv_cert.get(), ca_cert.get(), NID_basic_constraints, "critical,CA:FALSE");
+    add_x509_ext(srv_cert.get(), ca_cert.get(), NID_subject_alt_name, san_ext_value.c_str());
+    if (X509_sign(srv_cert.get(), ca_key.get(), EVP_sha256()) <= 0) {
+        throw std::runtime_error("test: failed signing server cert");
+    }
+
+    TestTlsPki out{
+        dir.file(prefix + "_ca.pem"),
+        dir.file(prefix + "_srv.pem"),
+        dir.file(prefix + "_srv.key")
+    };
+    write_pem_cert(out.ca_cert_path, ca_cert.get());
+    write_pem_cert(out.server_cert_path, srv_cert.get());
+    write_pem_key(out.server_key_path, srv_key.get());
+    return out;
+}
+
+class OneShotTlsHttpServer {
+public:
+    OneShotTlsHttpServer(const std::filesystem::path& cert_path,
+                         const std::filesystem::path& key_path,
+                         std::string response_body,
+                         int max_conns = 1)
+        : ssl_ctx_(boost::asio::ssl::context::tls_server),
+          acceptor_(ioc_, boost::asio::ip::tcp::endpoint(
+                              boost::asio::ip::make_address("127.0.0.1"), 0)),
+          response_body_(std::move(response_body)),
+          max_conns_(max_conns) {
+        ssl_ctx_.use_certificate_chain_file(cert_path.string());
+        ssl_ctx_.use_private_key_file(key_path.string(), boost::asio::ssl::context::pem);
+        port_ = acceptor_.local_endpoint().port();
+        worker_ = std::thread([this]() { serve(); });
+    }
+
+    ~OneShotTlsHttpServer() {
+        boost::system::error_code ec;
+        acceptor_.close(ec);
+        if (worker_.joinable()) worker_.join();
+    }
+
+    std::uint16_t port() const noexcept { return port_; }
+
+private:
+    void serve() {
+        namespace beast = boost::beast;
+        namespace http = beast::http;
+        namespace ssl = boost::asio::ssl;
+        for (int i = 0; i < max_conns_; ++i) {
+            boost::system::error_code ec;
+            boost::asio::ip::tcp::socket sock(ioc_);
+            acceptor_.accept(sock, ec);
+            if (ec) break;
+            ssl::stream<boost::asio::ip::tcp::socket> tls_sock(std::move(sock), ssl_ctx_);
+            tls_sock.handshake(ssl::stream_base::server, ec);
+            if (ec) continue;
+            beast::flat_buffer buf;
+            http::request<http::vector_body<uint8_t>> req;
+            http::read(tls_sock, buf, req, ec);
+            if (ec) continue;
+            http::response<http::string_body> res{http::status::ok, req.version()};
+            res.set(http::field::content_type, "application/json");
+            res.body() = response_body_;
+            res.prepare_payload();
+            http::write(tls_sock, res, ec);
+            tls_sock.shutdown(ec);
+        }
+    }
+
+    boost::asio::io_context ioc_;
+    boost::asio::ssl::context ssl_ctx_;
+    boost::asio::ip::tcp::acceptor acceptor_;
+    std::string response_body_;
+    int max_conns_;
+    std::uint16_t port_ = 0;
+    std::thread worker_;
+};
+
+} // namespace
+
+TEST(S3ShardBackend, TlsRejectsMismatchedServerHostnameAndAcceptsMatchingIp) {
+    TempDir dir;
+
+    // 1. CA-signed certificate issued for attacker.example must be REJECTED when connecting to 127.0.0.1
+    {
+        const auto pki = create_test_tls_pki(dir, "s3_bad", "attacker.example", "DNS:attacker.example");
+        OneShotTlsHttpServer srv(pki.server_cert_path, pki.server_key_path, "");
+
+        vault_gateway::S3BucketConfig cfg;
+        cfg.use_tls = true;
+        cfg.host = "127.0.0.1";
+        cfg.port = std::to_string(srv.port());
+        cfg.bucket = "shard-bucket";
+        cfg.access_key = "testkey";
+        cfg.secret_key = "testsecret";
+        cfg.ca_file = pki.ca_cert_path.string();
+        cfg.timeout_ms = 3000;
+
+        vault_gateway::S3MultiBucketShardBackend backend({cfg, cfg, cfg});
+        const std::vector<uint8_t> payload = {0xDE, 0xAD, 0xBE, 0xEF};
+        EXPECT_THROW(backend.write_shard("blob.enc", 0, payload), std::runtime_error);
+    }
+
+    // 2. CA-signed certificate with IP:127.0.0.1 SAN must SUCCEED
+    {
+        const auto pki = create_test_tls_pki(dir, "s3_ok", "127.0.0.1", "IP:127.0.0.1");
+        OneShotTlsHttpServer srv(pki.server_cert_path, pki.server_key_path, "");
+
+        vault_gateway::S3BucketConfig cfg;
+        cfg.use_tls = true;
+        cfg.host = "127.0.0.1";
+        cfg.port = std::to_string(srv.port());
+        cfg.bucket = "shard-bucket";
+        cfg.access_key = "testkey";
+        cfg.secret_key = "testsecret";
+        cfg.ca_file = pki.ca_cert_path.string();
+        cfg.timeout_ms = 3000;
+
+        vault_gateway::S3MultiBucketShardBackend backend({cfg, cfg, cfg});
+        const std::vector<uint8_t> payload = {0xDE, 0xAD, 0xBE, 0xEF};
+        EXPECT_NO_THROW(backend.write_shard("blob.enc", 0, payload));
+    }
+}
+
+TEST(ControlClient, TlsRejectsMismatchedServerHostname) {
+    TempDir dir;
+    const auto pki = create_test_tls_pki(dir, "ctrl_bad", "attacker.example", "DNS:attacker.example");
+    const auto client_key_path = dir.file("client_ec.key");
+    {
+        auto client_key = generate_ec_p256_key();
+        write_pem_key(client_key_path, client_key.get());
+    }
+
+    OneShotTlsHttpServer srv(
+        pki.server_cert_path,
+        pki.server_key_path,
+        R"({"version":"1.0","udp_reflector_port":3478})",
+        2);
+
+    control_plane::ControlClient client(
+        "wss://127.0.0.1:" + std::to_string(srv.port()),
+        client_key_path.string(),
+        "",
+        pki.ca_cert_path.string());
+
+    // Both HTTPS /api/v1/info and WSS /ws/control must reject the mismatched certificate
+    EXPECT_THROW((void)client.fetch_server_info(), std::exception);
+    EXPECT_THROW(client.connect_and_authenticate(), std::exception);
+}
+
+TEST(VaultHardening, RejectsControlCharactersInAuditorQueryAndEscapesAuditLog) {
+    TempDir dir;
+    const auto state_dir = dir.file("state");
+    const auto cloud_dir = dir.file("cloud");
+    std::filesystem::create_directories(cloud_dir);
+
+    vault_gateway::GatewayEngine engine(state_dir);
+    ASSERT_TRUE(engine.metadata_index().verify_audit_chain());
+
+    // 1. Crafted TOK_ identifier containing newline/tab must throw std::invalid_argument
+    EXPECT_THROW(
+        (void)engine.auditor_query("TOK_\nforged\t1", cloud_dir, {}, "deadbeef", "2099-01-01T00:00:00Z", "aud"),
+        std::invalid_argument);
+
+    // 2. Crafted auditor_id containing tab/CR/LF must throw std::invalid_argument
+    EXPECT_THROW(
+        (void)engine.auditor_query("Ahmed Hassan", cloud_dir, {}, "deadbeef", "2099-01-01T00:00:00Z", "aud\t\ninjected"),
+        std::invalid_argument);
+
+    EXPECT_TRUE(engine.metadata_index().verify_audit_chain());
+
+    // 3. Defense-in-depth: direct MetadataIndex::log_security_event with tabs/newlines must escape safely
+    auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(state_dir / "hsm_master.kek");
+    const auto idx_file = state_dir / "vault_index.tsv";
+    const auto audit_file = state_dir / "regtech_audit.log";
+    {
+        vault_index::MetadataIndex idx(idx_file, audit_file, kms);
+        idx.log_security_event("TEST\tACTION", "line1\nline2\r\tcol");
+        EXPECT_TRUE(idx.verify_audit_chain());
+    }
+    // Re-opening MetadataIndex and GatewayEngine on the same state_dir must verify cleanly without throwing
+    EXPECT_NO_THROW({
+        vault_index::MetadataIndex reloaded(idx_file, audit_file, kms);
+        EXPECT_TRUE(reloaded.verify_audit_chain());
+    });
+    EXPECT_NO_THROW({
+        vault_gateway::GatewayEngine reloaded_engine(state_dir);
+        EXPECT_TRUE(reloaded_engine.metadata_index().verify_audit_chain());
+    });
+}
+
 
 
 

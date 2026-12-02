@@ -486,16 +486,44 @@ std::string MetadataIndex::current_utc_iso() {
     return utc_iso_offset_seconds(0);
 }
 
+namespace {
+
+std::string sanitize_audit_field(std::string_view input) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(input.size());
+    for (unsigned char c : input) {
+        if (c == '\t') {
+            out += "\\t";
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c < 0x20 || c == 0x7f) {
+            out += "\\x";
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 void MetadataIndex::append_chained_audit_unlocked(const std::string& action, const std::string& detail) {
     const std::string ts = current_utc_iso();
+    const std::string safe_action = sanitize_audit_field(action);
+    const std::string safe_detail = sanitize_audit_field(detail);
     const std::string body = std::to_string(audit_seq_) + "|" + ts + "|" +
-                             action + "|" + detail + "|" + last_audit_mac_;
+                             safe_action + "|" + safe_detail + "|" + last_audit_mac_;
     const std::string entry_mac = kms_->hmac_audit_hex(body);
 
     std::ofstream log(audit_log_file_, std::ios::app);
     if (!log) throw std::runtime_error("MetadataIndex: cannot append to audit log");
-    log << audit_seq_ << '\t' << ts << '\t' << action << '\t'
-        << detail << '\t' << last_audit_mac_ << '\t' << entry_mac << '\n';
+    log << audit_seq_ << '\t' << ts << '\t' << safe_action << '\t'
+        << safe_detail << '\t' << last_audit_mac_ << '\t' << entry_mac << '\n';
     log.flush();
 
     last_audit_mac_ = entry_mac;
