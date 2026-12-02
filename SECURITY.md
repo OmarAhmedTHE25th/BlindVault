@@ -32,6 +32,8 @@ To report a vulnerability privately:
 
 ## Security Architecture & Verification
 
+For detailed in-scope components, supported platforms, and explicit non-goals, see [SCOPE.md](SCOPE.md).
+
 BlindVault enforces defense-in-depth controls aligned with OpenSSF Best Practices:
 
 - **Transport Security:** Mutual TLS 1.3 only (TLS 1.2 refused) with SHA-256 certificate fingerprint allowlisting for P2P transfers, and strict CA + RFC 2818 hostname verification (`ssl::host_name_verification`) for HTTPS S3 shards and WSS/HTTPS `blindvault-control` connections.
