@@ -376,6 +376,7 @@ scripts/                    End-to-end TLS test harness and certificate helpers
 
 ## Security, Governance & License
 
+* **Project & Security Scope:** [SCOPE.md](SCOPE.md)
 * **Security Policy & Private Vulnerability Reporting:** [SECURITY.md](SECURITY.md)
 * **Contributing Guidelines:** [CONTRIBUTING.md](CONTRIBUTING.md)
 * **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
