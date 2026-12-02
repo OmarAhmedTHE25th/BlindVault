@@ -14,6 +14,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/ssl.hpp>
@@ -237,6 +238,7 @@ HttpResponseData perform_s3_request(http::verb verb,
         if (!SSL_set_tlsext_host_name(stream.native_handle(), cfg.host.c_str())) {
             throw std::runtime_error("S3MultiBucketShardBackend: failed to set TLS SNI host");
         }
+        stream.set_verify_callback(ssl::host_name_verification(cfg.host));
         auto close_fn = [&stream]() {
             beast::error_code ignored;
             stream.shutdown(ignored);

@@ -22,6 +22,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ip/udp.hpp>
 #include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/beast/core.hpp>
@@ -177,6 +178,7 @@ std::unique_ptr<WsStream> connect_ws_stream(net::io_context& ioc,
         if (!SSL_set_tlsext_host_name(ws->next_layer().native_handle(), ep.host.c_str())) {
             throw std::runtime_error("ControlClient: failed setting TLS SNI host");
         }
+        ws->next_layer().set_verify_callback(ssl::host_name_verification(ep.host));
         beast::get_lowest_layer(*ws).expires_after(std::chrono::seconds(15));
         beast::get_lowest_layer(*ws).connect(results);
         ws->next_layer().handshake(ssl::stream_base::client);
@@ -633,6 +635,7 @@ ServerInfo ControlClient::fetch_server_info() {
         if (!SSL_set_tlsext_host_name(stream.native_handle(), impl_->endpoint.host.c_str())) {
             throw std::runtime_error("ControlClient: failed setting TLS SNI host");
         }
+        stream.set_verify_callback(ssl::host_name_verification(impl_->endpoint.host));
         beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
         beast::get_lowest_layer(stream).connect(results);
         stream.handshake(ssl::stream_base::client);
