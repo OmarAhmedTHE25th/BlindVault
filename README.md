@@ -7,6 +7,7 @@
 [![CI](https://github.com/OmarAhmedTHE25th/BlindVault/actions/workflows/ci.yml/badge.svg)](https://github.com/OmarAhmedTHE25th/BlindVault/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/OmarAhmedTHE25th/BlindVault/actions/workflows/codeql.yml/badge.svg)](https://github.com/OmarAhmedTHE25th/BlindVault/actions/workflows/codeql.yml)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17409/badge)](https://www.bestpractices.dev/projects/17409)
+[![OpenSSF Baseline](https://www.bestpractices.dev/projects/17409/baseline)](https://www.bestpractices.dev/projects/17409)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/OmarAhmedTHE25th/BlindVault/badge)](https://scorecard.dev/viewer/?uri=github.com/OmarAhmedTHE25th/BlindVault)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
