@@ -2588,9 +2588,11 @@ TEST(VaultHardening, RejectsControlCharactersInAuditorQueryAndEscapesAuditLog) {
     TempDir dir;
     const auto state_dir = dir.file("state");
     const auto cloud_dir = dir.file("cloud");
+    std::filesystem::create_directories(state_dir);
     std::filesystem::create_directories(cloud_dir);
+    auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(state_dir / "hsm_master.kek");
 
-    vault_gateway::GatewayEngine engine(state_dir);
+    vault_gateway::GatewayEngine engine(state_dir, 2, kms);
     ASSERT_TRUE(engine.metadata_index().verify_audit_chain());
 
     // 1. Crafted TOK_ identifier containing newline/tab must throw std::invalid_argument
@@ -2606,7 +2608,6 @@ TEST(VaultHardening, RejectsControlCharactersInAuditorQueryAndEscapesAuditLog) {
     EXPECT_TRUE(engine.metadata_index().verify_audit_chain());
 
     // 3. Defense-in-depth: direct MetadataIndex::log_security_event with tabs/newlines must escape safely
-    auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(state_dir / "hsm_master.kek");
     const auto idx_file = state_dir / "vault_index.tsv";
     const auto audit_file = state_dir / "regtech_audit.log";
     {
@@ -2620,7 +2621,7 @@ TEST(VaultHardening, RejectsControlCharactersInAuditorQueryAndEscapesAuditLog) {
         EXPECT_TRUE(reloaded.verify_audit_chain());
     });
     EXPECT_NO_THROW({
-        vault_gateway::GatewayEngine reloaded_engine(state_dir);
+        vault_gateway::GatewayEngine reloaded_engine(state_dir, 2, kms);
         EXPECT_TRUE(reloaded_engine.metadata_index().verify_audit_chain());
     });
 }
