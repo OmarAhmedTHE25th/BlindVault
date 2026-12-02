@@ -4,6 +4,11 @@
 
 # BlindVault — Hardened Zero-Knowledge RegTech Storage Gateway
 
+[![CI](https://github.com/OmarAhmedTHE25th/BlindVault/actions/workflows/ci.yml/badge.svg)](https://github.com/OmarAhmedTHE25th/BlindVault/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/OmarAhmedTHE25th/BlindVault/actions/workflows/codeql.yml/badge.svg)](https://github.com/OmarAhmedTHE25th/BlindVault/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/OmarAhmedTHE25th/BlindVault/badge)](https://scorecard.dev/viewer/?uri=github.com/OmarAhmedTHE25th/BlindVault)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A high-throughput, zero-knowledge storage gateway and secure transfer engine written in C++20 with Boost.Asio, Boost.Beast, OpenSSL 3, and Qt 6. Designed for banking and RegTech compliance, **BlindVault** sits between a bank's core transaction perimeter and low-cost commodity cloud storage—streaming CSV batches through an `O(1)`-RAM HMAC tokenizer, encrypting payloads at rest with **chunked streaming AES-256-GCM (`BVL3`)** aligned to fixed 64 KiB buckets (with automatic legacy `BVL2` read compatibility), wrapping batch keys under a Master KEK via **RFC 3394** (backed by PKCS#11 HSM or local software KMS), splitting 2-of-3 erasure shards across local or multi-bucket S3 object stores, and streaming blobs over **mutual TLS 1.3** (direct or via the companion `blindvault-control` NAT-traversal / relay control plane).
 
 Even if the remote storage server is compromised or inspected by an untrusted administrator, the cloud node holds zero customer identities, zero IP metadata, zero batch-size signals, and zero decryption keys. Inside the bank perimeter, unmasking customer PII requires **2-of-3 Compliance Officer Quorum** cryptographic sign-off using **offline detached Ed25519 signatures** bound to single-use CSPRNG challenge nonces and UTC expirations—the gateway stores only officer public keys (`*.pub`) and cannot mint approvals or replay consumed challenges.
@@ -367,6 +372,10 @@ scripts/                    End-to-end TLS test harness and certificate helpers
 .github/workflows/          CI (GCC/Clang, ASan/UBSan, SoftHSMv2 PKCS#11, libFuzzer) & Release pipelines
 ```
 
-## License
+## Security, Governance & License
 
-MIT — see [LICENSE](LICENSE).
+* **Security Policy & Private Vulnerability Reporting:** [SECURITY.md](SECURITY.md)
+* **Contributing Guidelines:** [CONTRIBUTING.md](CONTRIBUTING.md)
+* **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+* **Changelog:** [CHANGELOG.md](CHANGELOG.md)
+* **License:** MIT — see [LICENSE](LICENSE).

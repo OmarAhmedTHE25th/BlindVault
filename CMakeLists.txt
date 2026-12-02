@@ -8,6 +8,20 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 option(P2P_BUILD_TESTS "Build the unit tests" ON)
 option(P2P_SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer (GCC/Clang only)" OFF)
 option(P2P_BUILD_GUI "Build the Qt6 desktop application" OFF)
+option(P2P_HARDENING "Enable OpenSSF C/C++ compiler and linker hardening flags" ON)
+
+if(P2P_HARDENING)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        add_compile_options(/GS /guard:cf)
+        add_link_options(/DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF)
+    else()
+        add_compile_options(-Wformat -Wformat-security -fstack-protector-strong -fno-delete-null-pointer-checks)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_link_options(-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+        endif()
+    endif()
+endif()
 
 if (WIN32)
     add_compile_definitions(_WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
@@ -134,6 +148,7 @@ if(P2P_BUILD_TESTS)
     include(FetchContent)
     FetchContent_Declare(googletest
             URL https://github.com/google/googletest/archive/refs/tags/v1.14.0.zip
+            URL_HASH SHA256=1f357c27ca988c3f7c6b4bf68a9395005ac6761f034046e9dde0896e3aba00e4
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
@@ -173,6 +188,7 @@ if(P2P_BUILD_BENCHMARKS)
     set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(googlebenchmark
             URL https://github.com/google/benchmark/archive/refs/tags/v1.9.2.zip
+            URL_HASH SHA256=a13cdcd3b0e3725e371f977a2855fecd651fc0236c67da16e325b726057b15b
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(googlebenchmark)
