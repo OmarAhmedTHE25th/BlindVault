@@ -1,3 +1,9 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/transport/client_node.cpp
+    Purpose: Implementation of the asynchronous mTLS 1.3 file-transfer client state machine.
+*/
+
 #include "client_node.hpp"
 
 #include <chrono>
@@ -11,6 +17,10 @@
 
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
+
+//
+// Lifecycle & Public Entry Point
+//
 
 ClientNode::ClientNode(net::io_context& io_ctx,
                        net::ssl::context& ssl_ctx,
@@ -38,12 +48,17 @@ void ClientNode::send_file(const std::string& port, const std::string& host, con
         });
 }
 
+//
+// Logging, Teardown & Timeout Watchdog
+//
+
 void ClientNode::log(const std::string& msg, bool error) {
     (error ? std::cerr : std::cout) << "[CLIENT] " << msg << '\n';
     if (events_.on_log) events_.on_log("[CLIENT] " + msg);
 }
 
 void ClientNode::finish(const std::string& reason) {
+    // Idempotent guard: multiple concurrent async completions (e.g., timeout + socket error) may call finish()
     if (done_) return;
     done_ = true;
     timer_.cancel();
@@ -57,6 +72,8 @@ void ClientNode::finish(const std::string& reason) {
 }
 
 bool ClientNode::handle_unknown_ca(const boost::system::error_code& ec) {
+    // In TLS 1.3, the server verifies the client certificate after the client's Finished flight,
+    // so an "unknown ca" alert often surfaces on the first application write or read rather than handshake()
     if (ec && ec != net::error::operation_aborted &&
         ec.message().find("unknown ca") != std::string::npos) {
         log("The receiver may not trust you yet.", true);
@@ -76,6 +93,10 @@ void ClientNode::arm_timeout() {
         }
     });
 }
+
+//
+// Connection & mTLS Handshake
+//
 
 void ClientNode::connect(const tcp::resolver::results_type& endpoints) {
     net::async_connect(ssl_socket_.lowest_layer(), endpoints,
@@ -109,6 +130,7 @@ void ClientNode::handshake() {
             }
             self->reset_timeout();
 
+            // Extract and log the authenticated peer's SHA-256 fingerprint for auditability and UI display
             X509* cert = SSL_get_peer_certificate(self->ssl_socket_.native_handle());
             if (cert) {
                 try {
@@ -128,12 +150,18 @@ void ClientNode::handshake() {
         });
 }
 
+//
+// Metadata & ACK Protocol Framing
+//
+
 void ClientNode::prepare_and_send_header() {
     try {
+        // Pre-compute size and full-file SHA-256 before transmitting so the receiver can verify on arrival
         total_size_ = FileStreamer::get_file_size(file_path_);
         auto file_hash = FileStreamer::compute_sha256(file_path_);
         file_name_ = std::filesystem::path(file_path_).filename().string();
 
+        // Populate packed 47-byte wire header in big-endian network byte order
         header_.msg_type = static_cast<uint8_t>(MessageType::METADATA);
         header_.payload_len = boost::endian::native_to_big(static_cast<uint32_t>(file_name_.length()));
         header_.total_file_size = boost::endian::native_to_big(total_size_);
@@ -151,6 +179,8 @@ void ClientNode::prepare_and_send_header() {
                     if (self->handle_unknown_ca(ec)) {
                         return;
                     }
+                    // Probe the socket with a read to surface any deferred TLS 1.3 alert (e.g., unknown_ca)
+                    // that the server queued while rejecting our client certificate
                     net::async_read(self->ssl_socket_, net::buffer(&self->ack_header_, sizeof(PacketHeader)),
                         [self, ec](const boost::system::error_code& read_ec, std::size_t) {
                             if (read_ec && self->handle_unknown_ca(read_ec)) {
@@ -181,6 +211,7 @@ void ClientNode::send_filename_payload() {
                 if (self->handle_unknown_ca(ec)) {
                     return;
                 }
+                // Same TLS 1.3 deferred alert probe as in prepare_and_send_header()
                 net::async_read(self->ssl_socket_, net::buffer(&self->ack_header_, sizeof(PacketHeader)),
                     [self, ec](const boost::system::error_code& read_ec, std::size_t) {
                         if (read_ec && self->handle_unknown_ca(read_ec)) {
@@ -220,6 +251,7 @@ void ClientNode::read_reply(std::function<void(AckStatus)> handler) {
                 return;
             }
             self->reset_timeout();
+            // Every ACK frame must carry MessageType::ACK and a 1-byte AckStatus payload
             if (self->ack_header_.msg_type != static_cast<uint8_t>(MessageType::ACK) ||
                 boost::endian::big_to_native(self->ack_header_.payload_len) != 1) {
                 self->log("Malformed reply from receiver", true);
@@ -240,6 +272,10 @@ void ClientNode::read_reply(std::function<void(AckStatus)> handler) {
                 });
         });
 }
+
+//
+// File Streaming & EOF Finalization
+//
 
 void ClientNode::open_file_and_stream() {
     file_stream_.open(file_path_, std::ios::binary);
@@ -267,6 +303,7 @@ void ClientNode::report_progress() {
 }
 
 void ClientNode::stream_next_chunk() {
+    // Stop only when read() fails AND zero trailing bytes were extracted into buffer_
     if (!file_stream_.read(buffer_.data(), static_cast<std::streamsize>(buffer_.size())) && file_stream_.gcount() == 0) {
         log("File transfer complete!");
         send_end_of_file_signal();

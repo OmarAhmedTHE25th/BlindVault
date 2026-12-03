@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/vault/s3_shard_backend.cpp
+    Purpose: Multi-bucket S3-compatible erasure shard backend implementing AWS Signature V4
+             request signing and Boost.Beast HTTP/TLS object I/O.
+*/
+
 #include "s3_shard_backend.hpp"
 
 #include <algorithm>
@@ -32,18 +39,25 @@ namespace net = boost::asio;
 namespace ssl = net::ssl;
 using tcp = net::ip::tcp;
 
+//
+// SigV4 Primitives & HTTP/TLS Transport Helpers
+//
+
 namespace {
 
+//! Compute the lowercase hex SHA-256 digest of a raw byte buffer.
 std::string sha256_hex(const uint8_t* data, std::size_t len) {
     std::array<uint8_t, SHA256_DIGEST_LENGTH> digest{};
     SHA256(data, len, digest.data());
     return vault_crypto::bytes_to_hex(digest.data(), digest.size());
 }
 
+//! Compute the lowercase hex SHA-256 digest of a string view.
 std::string sha256_hex(std::string_view text) {
     return sha256_hex(reinterpret_cast<const uint8_t*>(text.data()), text.size());
 }
 
+//! Compute a raw 32-byte HMAC-SHA256 digest for SigV4 key derivation and signing.
 std::vector<uint8_t> hmac_sha256_raw(const uint8_t* key, std::size_t key_len,
                                      const uint8_t* msg, std::size_t msg_len) {
     std::array<uint8_t, EVP_MAX_MD_SIZE> out{};
@@ -55,16 +69,19 @@ std::vector<uint8_t> hmac_sha256_raw(const uint8_t* key, std::size_t key_len,
     return std::vector<uint8_t>(out.begin(), out.begin() + out_len);
 }
 
+//! Overload of `hmac_sha256_raw` accepting string-view key and message.
 std::vector<uint8_t> hmac_sha256_raw(std::string_view key, std::string_view msg) {
     return hmac_sha256_raw(reinterpret_cast<const uint8_t*>(key.data()), key.size(),
                            reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
 }
 
+//! Overload of `hmac_sha256_raw` accepting a derived binary key vector and string-view message.
 std::vector<uint8_t> hmac_sha256_raw(const std::vector<uint8_t>& key, std::string_view msg) {
     return hmac_sha256_raw(key.data(), key.size(),
                            reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
 }
 
+//! Percent-encode a URI path per AWS SigV4 rules (preserving unreserved chars and `/`).
 std::string uri_encode_path(std::string_view path) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     std::string out;
@@ -82,6 +99,7 @@ std::string uri_encode_path(std::string_view path) {
     return out;
 }
 
+//! Format the current UTC wall-clock time as an AWS `x-amz-date` timestamp (`YYYYMMDDTHHMMSSZ`).
 std::string current_amz_date() {
     const auto now = std::chrono::system_clock::now();
     const std::time_t t = std::chrono::system_clock::to_time_t(now);
@@ -96,6 +114,7 @@ std::string current_amz_date() {
     return ss.str();
 }
 
+//! Build the HTTP `Host` header value, omitting default ports (80/443) as required by SigV4.
 std::string make_host_header(const S3BucketConfig& cfg) {
     const bool is_default_port =
         (!cfg.use_tls && cfg.port == "80") || (cfg.use_tls && cfg.port == "443") || cfg.port.empty();
@@ -105,6 +124,7 @@ std::string make_host_header(const S3BucketConfig& cfg) {
     return cfg.host + ":" + cfg.port;
 }
 
+//! Construct the path-style canonical URI `/<bucket>[/<key_prefix>]/<object_key>` and URI-encode it.
 std::string make_canonical_uri(const S3BucketConfig& cfg, std::string_view object_key) {
     std::string path = "/" + cfg.bucket;
     if (!cfg.key_prefix.empty()) {
@@ -119,30 +139,39 @@ std::string make_canonical_uri(const S3BucketConfig& cfg, std::string_view objec
     return uri_encode_path(path);
 }
 
+//! Derive the S3 object key `<blob_filename>.shard<index>` for a given blob and shard index.
 std::string shard_object_key(const std::filesystem::path& blob_name, std::size_t shard_index) {
     return blob_name.filename().string() + ".shard" + std::to_string(shard_index);
 }
 
+//! Parsed HTTP response status code and raw response body.
 struct HttpResponseData {
-    unsigned status = 0;
-    std::vector<uint8_t> body;
+    unsigned status = 0;        //!< HTTP status code (e.g. 200, 404).
+    std::vector<uint8_t> body;  //!< Raw response payload bytes (empty for HEAD).
 };
 
+//! Per-request state shared across Boost.Beast asynchronous write/read callbacks.
 struct S3OpContext {
-    http::verb verb;
-    std::chrono::milliseconds timeout;
-    http::request<http::vector_body<uint8_t>> req;
-    http::response<http::vector_body<uint8_t>> res;
-    http::response_parser<http::vector_body<uint8_t>> head_parser;
-    beast::flat_buffer buf;
-    HttpResponseData out;
-    std::optional<std::string> async_err;
+    http::verb verb;                                        //!< HTTP method (PUT, GET, or HEAD).
+    std::chrono::milliseconds timeout;                      //!< Per-phase socket timeout.
+    http::request<http::vector_body<uint8_t>> req;          //!< Outgoing signed HTTP/1.1 request.
+    http::response<http::vector_body<uint8_t>> res;         //!< Incoming full response (GET/PUT).
+    http::response_parser<http::vector_body<uint8_t>> head_parser; //!< Header-only parser for HEAD.
+    beast::flat_buffer buf;                                 //!< Beast read buffer.
+    HttpResponseData out;                                   //!< Captured response status and body.
+    std::optional<std::string> async_err;                   //!< First async transport error, if any.
 
+    //! Record the failing I/O stage and Boost.Beast error message.
     void set_error(const std::string& stage, const beast::error_code& ec) {
         async_err = stage + ": " + ec.message();
     }
 };
 
+/*!
+ * @brief Asynchronously write an S3 HTTP request and read its response on a plain or TLS stream.
+ * @tparam Stream  Boost.Beast `tcp_stream` or `ssl_stream<tcp_stream>`.
+ * @tparam CloseFn Callable invoked to gracefully shut down the stream after reading.
+ */
 template <typename Stream, typename CloseFn>
 void async_write_and_read_s3(Stream& stream, S3OpContext& ctx, CloseFn close_fn) {
     beast::get_lowest_layer(stream).expires_after(ctx.timeout);
@@ -152,6 +181,7 @@ void async_write_and_read_s3(Stream& stream, S3OpContext& ctx, CloseFn close_fn)
             if (ec3) return ctx.set_error("write", ec3);
             beast::get_lowest_layer(stream).expires_after(ctx.timeout);
             if (ctx.verb == http::verb::head) {
+                // HEAD responses carry Content-Length without a body; skip body parsing to avoid stalling.
                 ctx.head_parser.skip(true);
                 http::async_read(
                     stream, ctx.buf, ctx.head_parser,
@@ -173,6 +203,15 @@ void async_write_and_read_s3(Stream& stream, S3OpContext& ctx, CloseFn close_fn)
         });
 }
 
+/*!
+ * @brief Execute a single SigV4-signed HTTP or HTTPS request against an S3-compatible endpoint.
+ * @param verb       HTTP verb (`put`, `get`, or `head`).
+ * @param cfg        Target bucket endpoint, credentials, TLS, and timeout configuration.
+ * @param object_key Object key relative to the bucket (and optional prefix).
+ * @param body       Request payload bytes (non-empty for PUT).
+ * @return HTTP status code and response body.
+ * @throws std::runtime_error on DNS, TCP, TLS handshake, SNI, or HTTP I/O failure.
+ */
 HttpResponseData perform_s3_request(http::verb verb,
                                     const S3BucketConfig& cfg,
                                     std::string_view object_key,
@@ -235,6 +274,7 @@ HttpResponseData perform_s3_request(http::verb verb,
         ssl_ctx.set_verify_mode(ssl::verify_peer);
 
         beast::ssl_stream<beast::tcp_stream> stream{ioc, ssl_ctx};
+        // Set TLS SNI and verify the server certificate hostname to prevent MITM on shared hosts.
         if (!SSL_set_tlsext_host_name(stream.native_handle(), cfg.host.c_str())) {
             throw std::runtime_error("S3MultiBucketShardBackend: failed to set TLS SNI host");
         }
@@ -272,11 +312,13 @@ HttpResponseData perform_s3_request(http::verb verb,
     return ctx.out;
 }
 
+//! Return a non-empty environment variable value, or `nullptr` if unset or empty.
 const char* lookup_env(const char* name) {
     const char* val = std::getenv(name);
     return (val && val[0] != '\0') ? val : nullptr;
 }
 
+//! Look up `BLINDVAULT_SHARD<index>_<suffix>`, falling back to a shared AWS environment variable.
 std::string lookup_shard_env(std::size_t index, std::string_view suffix, std::string_view fallback_env = {}) {
     const std::string key = "BLINDVAULT_SHARD" + std::to_string(index) + "_" + std::string(suffix);
     if (const char* v = lookup_env(key.c_str())) return v;
@@ -289,6 +331,16 @@ std::string lookup_shard_env(std::size_t index, std::string_view suffix, std::st
 
 } // namespace
 
+//
+// URL Parsing & AWS Signature V4 Signing
+//
+
+/*!
+ * @brief Parse an S3 endpoint URL (`http(s)://[access:secret@]host[:port]/bucket[/prefix]`).
+ * @param url Path-style S3 endpoint URL string.
+ * @return Populated `S3BucketConfig` with scheme, host, port, bucket, optional prefix, and credentials.
+ * @throws std::runtime_error if the URL scheme, authority, IPv6 brackets, or bucket name is invalid.
+ */
 S3BucketConfig parse_s3_endpoint_url(std::string_view url) {
     S3BucketConfig cfg;
     std::string_view rest = url;
@@ -363,6 +415,16 @@ S3BucketConfig parse_s3_endpoint_url(std::string_view url) {
     return cfg;
 }
 
+/*!
+ * @brief Compute AWS Signature Version 4 headers (`Authorization`, `x-amz-date`, payload hash).
+ * @param method            HTTP method (e.g. `PUT`, `GET`, `HEAD`).
+ * @param config            Bucket endpoint, region, and access/secret keys.
+ * @param object_key        Object key within the bucket.
+ * @param body              Request payload bytes (hashed via SHA-256).
+ * @param override_amz_date Optional fixed `YYYYMMDDTHHMMSSZ` timestamp for deterministic testing.
+ * @return Populated `AwsSigV4SignedHeaders` ready to attach to the HTTP request.
+ * @throws std::runtime_error if credentials are missing or `x-amz-date` is malformed.
+ */
 AwsSigV4SignedHeaders sign_aws_v4(std::string_view method,
                                    const S3BucketConfig& config,
                                    std::string_view object_key,
@@ -385,6 +447,7 @@ AwsSigV4SignedHeaders sign_aws_v4(std::string_view method,
     const std::string region = config.region.empty() ? "us-east-1" : config.region;
     const std::string signed_headers = "host;x-amz-content-sha256;x-amz-date";
 
+    // Build canonical request with sorted lowercase signed headers and SHA-256 payload digest.
     std::ostringstream canonical_req;
     canonical_req << method << '\n'
                   << out.canonical_uri << '\n'
@@ -401,6 +464,7 @@ AwsSigV4SignedHeaders sign_aws_v4(std::string_view method,
         "AWS4-HMAC-SHA256\n" + out.amz_date + "\n" + scope + "\n" +
         sha256_hex(canonical_req.str());
 
+    // Derive the scoped SigV4 signing key chain: date -> region -> service -> aws4_request.
     const auto k_date = hmac_sha256_raw("AWS4" + config.secret_key, date_stamp);
     const auto k_region = hmac_sha256_raw(k_date, region);
     const auto k_service = hmac_sha256_raw(k_region, "s3");
@@ -416,6 +480,11 @@ AwsSigV4SignedHeaders sign_aws_v4(std::string_view method,
     return out;
 }
 
+//
+// S3MultiBucketShardBackend
+//
+
+//! Validate and store the three independent S3 bucket configurations for 2-of-3 sharding.
 S3MultiBucketShardBackend::S3MultiBucketShardBackend(std::array<S3BucketConfig, 3> buckets)
     : buckets_(std::move(buckets)) {
     for (std::size_t i = 0; i < 3; ++i) {
@@ -426,6 +495,7 @@ S3MultiBucketShardBackend::S3MultiBucketShardBackend(std::array<S3BucketConfig, 
     }
 }
 
+//! Upload an erasure shard via SigV4-signed HTTP PUT, throwing on non-2xx responses.
 void S3MultiBucketShardBackend::write_shard(const std::filesystem::path& blob_name,
                                             std::size_t shard_index,
                                             const std::vector<uint8_t>& shard) {
@@ -439,6 +509,7 @@ void S3MultiBucketShardBackend::write_shard(const std::filesystem::path& blob_na
     }
 }
 
+//! Download an erasure shard via HTTP GET, returning `std::nullopt` if missing or unreachable.
 std::optional<std::vector<uint8_t>> S3MultiBucketShardBackend::read_shard(
     const std::filesystem::path& blob_name,
     std::size_t shard_index) {
@@ -457,6 +528,7 @@ std::optional<std::vector<uint8_t>> S3MultiBucketShardBackend::read_shard(
     }
 }
 
+//! Check whether an erasure shard exists in its target bucket using an HTTP HEAD request.
 bool S3MultiBucketShardBackend::head_shard(const std::filesystem::path& blob_name,
                                            std::size_t shard_index) {
     if (shard_index >= 3) return false;
@@ -470,6 +542,7 @@ bool S3MultiBucketShardBackend::head_shard(const std::filesystem::path& blob_nam
     }
 }
 
+//! Return the `S3BucketConfig` for shard index 0, 1, or 2, throwing `std::out_of_range` otherwise.
 const S3BucketConfig& S3MultiBucketShardBackend::bucket_config(std::size_t shard_index) const {
     if (shard_index >= 3) {
         throw std::out_of_range("S3MultiBucketShardBackend: shard_index must be 0, 1, or 2");
@@ -477,6 +550,15 @@ const S3BucketConfig& S3MultiBucketShardBackend::bucket_config(std::size_t shard
     return buckets_[shard_index];
 }
 
+//
+// Environment Factory
+//
+
+/*!
+ * @brief Build an `S3MultiBucketShardBackend` from `BLINDVAULT_SHARD{0,1,2}_URL` environment variables.
+ * @return Configured backend shared pointer, or `nullptr` if none of the three URLs are set.
+ * @throws std::runtime_error if only a subset of the three URLs is set or credentials are missing.
+ */
 std::shared_ptr<S3MultiBucketShardBackend> create_s3_shard_backend_from_env() {
     std::array<const char*, 3> urls = {
         lookup_env("BLINDVAULT_SHARD0_URL"),

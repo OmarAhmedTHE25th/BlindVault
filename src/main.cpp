@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/main.cpp
+    Purpose: CLI entrypoint dispatching P2P/client/server mTLS transfers, control-plane pairing,
+             RegTech vault gateway operations, compliance officer signing, and benchmarks.
+*/
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -25,8 +32,13 @@
 namespace fs = std::filesystem;
 namespace net = boost::asio;
 
+//
+// CLI Argument Parsing & Subcommand Helpers
+//
+
 namespace {
 
+//! Verify that local TLS identity files exist and warn if the peer trust store is empty.
 // Every mode needs an identity of its own; an empty trust list is legal but means nobody gets in
 void check_ready(const trust::TrustStore& store) {
     if (!fs::exists(identity::CERT_FILE) || !fs::exists(identity::KEY_FILE)) {
@@ -39,6 +51,7 @@ void check_ready(const trust::TrustStore& store) {
     }
 }
 
+//! Parse and range-validate a TCP port number in [1, 65535].
 uint16_t parse_port(const std::string& text) {
     int value = 0;
     try {
@@ -54,6 +67,7 @@ uint16_t parse_port(const std::string& text) {
     return static_cast<uint16_t>(value);
 }
 
+//! Parse an unsigned `std::size_t` CLI argument, rejecting trailing non-digit characters.
 std::size_t parse_size_arg(const std::string& text, const std::string& label) {
     std::size_t used = 0;
     const unsigned long long v = std::stoull(text, &used);
@@ -61,6 +75,7 @@ std::size_t parse_size_arg(const std::string& text, const std::string& label) {
     return static_cast<std::size_t>(v);
 }
 
+//! Parse an `--advertise <host:port>` endpoint hint (supporting bracketed IPv6 literals).
 control_plane::EndpointHint parse_advertise_hint(const std::string& spec) {
     const std::size_t colon = spec.rfind(':');
     if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size()) {
@@ -73,6 +88,7 @@ control_plane::EndpointHint parse_advertise_hint(const std::string& spec) {
     return control_plane::EndpointHint{host, parse_port(spec.substr(colon + 1)), "tcp"};
 }
 
+//! Check whether `argv[2..argc-1]` contains the specified CLI flag.
 bool contains_flag(int argc, char* argv[], const std::string& flag) {
     for (int i = 2; i < argc; ++i) {
         if (argv[i] == flag) return true;
@@ -80,17 +96,19 @@ bool contains_flag(int argc, char* argv[], const std::string& flag) {
     return false;
 }
 
+//! Parsed options for control-plane-assisted pairing and relay fallback modes.
 struct ControlOptions {
-    std::string control_url;
-    bool invite = false;
-    std::string claim_code;
-    bool force_relay = false;
-    std::string ca_file;
-    std::string passphrase;
-    std::vector<control_plane::EndpointHint> advertise;
-    std::vector<std::string> positional;
+    std::string control_url;                            //!< Base URL of the BlindVault control server.
+    bool invite = false;                                //!< Create a new pairing invite code.
+    std::string claim_code;                             //!< Existing pairing invite code to claim.
+    bool force_relay = false;                           //!< Skip direct TCP and force WebSocket relay.
+    std::string ca_file;                                //!< Optional custom CA bundle for control TLS.
+    std::string passphrase;                             //!< Optional passphrase for encrypted private key.
+    std::vector<control_plane::EndpointHint> advertise; //!< Explicit `host:port` hints to advertise.
+    std::vector<std::string> positional;                //!< Remaining positional CLI arguments.
 };
 
+//! Parse `--control` and related flags from `argv[2..argc-1]`, defaulting to `--invite` mode.
 ControlOptions parse_control_options(int argc, char* argv[]) {
     ControlOptions opts;
     for (int i = 2; i < argc; ++i) {
@@ -123,6 +141,17 @@ ControlOptions parse_control_options(int argc, char* argv[]) {
     return opts;
 }
 
+//
+// Vault Gateway CLI Subcommands
+//
+
+/*!
+ * @brief Dispatch `BlindVault vault <offload|challenge|query|rotate-kek>` subcommands.
+ * @param argc Argument count passed to `main`.
+ * @param argv Argument vector passed to `main`.
+ * @return Process exit code (0 on success, 1 on quorum denial or verification failure).
+ * @throws std::runtime_error on invalid CLI arguments or gateway errors.
+ */
 int handle_vault_command(int argc, char* argv[]) {
     if (argc < 3) {
         throw std::runtime_error(
@@ -250,6 +279,7 @@ int handle_vault_command(int argc, char* argv[]) {
     throw std::runtime_error("Unknown vault subcommand: " + sub);
 }
 
+//! Print top-level CLI usage instructions for transport, vault, officer, and identity modes.
 void print_usage(const char* program) {
     std::cerr << "Usage:\n"
               << "  " << program << " receive <port> [save_folder] [--control <url> --invite|--claim <code>]\n"
@@ -270,6 +300,17 @@ void print_usage(const char* program) {
 
 } // namespace
 
+//
+// Main Entrypoint
+//
+
+/*!
+ * @brief CLI entrypoint routing officer quorum tools, vault commands, benchmarks, identity
+ *        management, and direct/control-plane mTLS transfer modes.
+ * @param argc Argument count.
+ * @param argv Argument vector.
+ * @return 0 on success, 1 on CLI usage or runtime error.
+ */
 int main(int argc, char* argv[]) {
 #ifndef _WIN32
     // Write each log line immediately, even when output is redirected to a file or pipe

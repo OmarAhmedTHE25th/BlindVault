@@ -1,10 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: include/security/cli_identity.hpp
+    Purpose: Command-line handlers for node identity generation, fingerprint inspection, and peer trust management.
+*/
+
 #pragma once
-// Command line for managing your identity and who you trust:
-//   init [--force] [name]          create identity.key and identity.crt
-//   fingerprint                    show your fingerprint
-//   trust add <fingerprint> <name> trust a peer
-//   trust list                     show who you trust
-//   trust remove <name|fingerprint>
 
 #include <filesystem>
 #include <iostream>
@@ -27,6 +27,12 @@
 namespace cli {
 namespace detail {
 
+/*!
+ * @brief Read a passphrase from standard input with terminal echo disabled.
+ * @param prompt Prompt string written to stdout when attached to an interactive TTY.
+ * @return The entered passphrase, or an empty string on EOF.
+ * @note In non-interactive environments (piped stdin, CI), reads a single line without echoing a prompt.
+ */
 inline std::string read_password(const std::string& prompt) {
     if (!ISATTY(FILENO(stdin))) {
         // Non-interactive environment (CI, automated test script, piped stdin)
@@ -40,6 +46,7 @@ inline std::string read_password(const std::string& prompt) {
     std::cout << prompt << std::flush;
     std::string pass;
 #ifdef _WIN32
+    // Read raw keystrokes via _getch() so characters are never echoed to the Windows console
     char ch;
     while ((ch = static_cast<char>(_getch())) != '\r' && ch != '\n') {
         if (ch == '\b') {
@@ -53,6 +60,7 @@ inline std::string read_password(const std::string& prompt) {
     }
     std::cout << '\n';
 #else
+    // Disable POSIX terminal ECHO flag for the duration of the passphrase read and restore it immediately after
     termios old_t{}, new_t{};
     tcgetattr(STDIN_FILENO, &old_t);
     new_t = old_t;
@@ -66,6 +74,7 @@ inline std::string read_password(const std::string& prompt) {
     return pass;
 }
 
+//! Resolve the default certificate common name from the OS user environment variable, falling back to "a-node".
 inline std::string default_name() {
 #ifdef _WIN32
     const char* user = std::getenv("USERNAME");
@@ -75,6 +84,7 @@ inline std::string default_name() {
     return user ? std::string(user) : "a-node";
 }
 
+//! Print usage instructions for identity and trust subcommands to stderr.
 inline void print_identity_usage(const std::string& program) {
     std::cerr << "Identity management:\n"
               << "  " << program << " init [--force] [name]          create identity.key and identity.crt\n"
@@ -84,6 +94,12 @@ inline void print_identity_usage(const std::string& program) {
               << "  " << program << " trust remove <name|fingerprint>\n";
 }
 
+/*!
+ * @brief Handle the `init [--force] [name]` subcommand to generate a node keypair and self-signed certificate.
+ * @param args Full subcommand argument vector (`args[0]` is `"init"`).
+ * @param program Executable name used in usage and help messages.
+ * @return 0 on success, 1 on argument error, passphrase mismatch, or generation failure.
+ */
 inline int init(const std::vector<std::string>& args, const std::string& program) {
     bool force = false;
     std::string name;
@@ -95,6 +111,7 @@ inline int init(const std::vector<std::string>& args, const std::string& program
     if (name.empty()) name = default_name();
 
     std::string pass1;
+    // Only prompt for a key passphrase interactively; non-TTY invocations default to an unencrypted key
     if (ISATTY(FILENO(stdin))) {
         pass1 = read_password("Enter passphrase for private key (press Enter for none): ");
         if (!pass1.empty()) {
@@ -122,6 +139,7 @@ inline int init(const std::vector<std::string>& args, const std::string& program
     }
 }
 
+//! Handle the `fingerprint` subcommand by printing the SHA-256 fingerprint of the local identity certificate.
 inline int fingerprint() {
     try {
         const std::string fp = identity::fingerprint_of_file(identity::CERT_FILE);
@@ -133,6 +151,12 @@ inline int fingerprint() {
     }
 }
 
+/*!
+ * @brief Handle the `trust <add|list|remove>` subcommands against the local peer trust store.
+ * @param args Full subcommand argument vector (`args[0]` is `"trust"`).
+ * @param program Executable name used in usage messages.
+ * @return 0 on success, 1 on invalid arguments or trust store error.
+ */
 inline int trust(const std::vector<std::string>& args, const std::string& program) {
     if (args.size() < 2) { print_identity_usage(program); return 1; }
     const std::string& cmd = args[1];
@@ -146,6 +170,7 @@ inline int trust(const std::vector<std::string>& args, const std::string& progra
     } else if (cmd == "list" && args.size() == 2) {
         std::vector<std::string> warnings;
         const auto entries = store.list(&warnings);
+        // Surface any malformed lines skipped during parsing so the operator can repair the trust file
         for (const auto& w : warnings) std::cerr << "[WARNING] " << w << "\n";
         if (entries.empty()) {
             std::cout << "Your trust list is empty.\n";
@@ -169,10 +194,17 @@ inline int trust(const std::vector<std::string>& args, const std::string& progra
 
 } // namespace detail
 
+//! Print usage instructions for all identity management subcommands.
 inline void print_identity_usage(const std::string& program) {
     detail::print_identity_usage(program);
 }
 
+/*!
+ * @brief Dispatch an identity-related CLI subcommand (`init`, `fingerprint`, or `trust`).
+ * @param args Positional CLI arguments starting at the subcommand name.
+ * @param program Executable name used in help output.
+ * @return Process exit code (0 or 1) if handled, or -1 if `args[0]` is not an identity command.
+ */
 inline int handle_identity_command(const std::vector<std::string>& args, const std::string& program) {
     if (args.empty()) return -1;
     const std::string& cmd = args[0];

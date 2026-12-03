@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: gui/network_bridge.cpp
+    Purpose: Implementation of the Qt-to-Boost.Asio asynchronous bridge handling mTLS 1.3
+             transfers, CPU-pool crypto/tokenization pipelines, and Ed25519 quorum verification.
+*/
+
 #include "network_bridge.hpp"
 #include "tls_trust.hpp"
 #include "identity.hpp"
@@ -10,13 +17,23 @@
 #include "client_node.hpp"
 #include "events.hpp"
 
+//
+// Internal Helpers
+//
+
 namespace {
+/*!
+ * @brief Resolves and ensures the writable application data directory for node identity files.
+ * @return Platform-native filesystem path to the BlindVault AppData directory.
+ * @throws std::runtime_error if the directory cannot be created.
+ */
 std::filesystem::path getIdentityDirectory() {
     const QString qPath = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (const QDir dir(qPath); !dir.exists() && !dir.mkpath(".")) {
         throw std::runtime_error("cannot create identity directory: " + qPath.toStdString());
     }
 #ifdef _WIN32
+    // Preserve full UTF-16 Windows paths via std::wstring
     return std::filesystem::path(qPath.toStdWString());
 #else
     return {qPath.toStdString()};
@@ -24,22 +41,39 @@ std::filesystem::path getIdentityDirectory() {
 }
 } // namespace
 
+//
+// Lifecycle & Configuration
+//
+
+/*!
+ * @brief Initializes the Asio I/O thread, CPU worker pool, TrustStore, GatewayEngine, and
+ *        stdout/stderr log forwarding.
+ * @param parent Optional Qt parent QObject.
+ * @note Signals emitted from worker threads are automatically queued to the Qt GUI thread.
+ */
 NetworkBridge::NetworkBridge(QObject* parent)
     : QObject(parent),
       work_guard_(boost::asio::make_work_guard(io_ctx_)),
       cpu_pool_(std::max(2u, std::thread::hardware_concurrency())),
       trust_store_(std::make_shared<trust::TrustStore>(getIdentityDirectory() / identity::TRUST_FILE)),
       gateway_engine_(std::make_unique<vault_gateway::GatewayEngine>(getIdentityDirectory(), /*quorum_threshold=*/2)) {
+    // Dedicated single-threaded Asio loop for non-blocking mTLS socket I/O
     worker_thread_ = std::thread([this]() {
         io_ctx_.run();
     });
     auto forward = [this](const std::string& line) {
         emit logMessage(QString::fromStdString(line));
     };
+    // Tee stdout/stderr into the GUI activity log while keeping terminal output intact
     cout_fwd_ = std::make_unique<LineForwardBuf>(std::cout, forward);
     cerr_fwd_ = std::make_unique<LineForwardBuf>(std::cerr, forward);
 }
 
+/*!
+ * @brief Gracefully shuts down the Asio I/O loop and CPU worker pool before member destruction.
+ * @note Threads are joined before `gateway_engine_`, `trust_store_`, and `cout_fwd_`/`cerr_fwd_`
+ *       are torn down to avoid use-after-free on queued callbacks.
+ */
 NetworkBridge::~NetworkBridge() {
     work_guard_.reset();
     io_ctx_.stop();
@@ -50,11 +84,22 @@ NetworkBridge::~NetworkBridge() {
     cpu_pool_.join();
 }
 
+//! Stores the decrypted-identity passphrase for subsequent mTLS context initialization.
 void NetworkBridge::setIdentityPassphrase(const QString& passphrase) {
     identity_passphrase_ = passphrase.toStdString();
 }
 
+//
+// mTLS 1.3 Network Operations
+//
+
+/*!
+ * @brief Starts the local mTLS 1.3 cloud storage receiver on the Asio I/O thread.
+ * @param port    TCP port to bind the TLS 1.3 listener on.
+ * @param saveDir Local filesystem directory where received ciphertext blobs are stored.
+ */
 void NetworkBridge::startServer(uint16_t port, const QString& saveDir) {
+    // Post onto io_ctx_ so SSL context and ServerNode are created/owned on the network thread
     boost::asio::post(io_ctx_, [this, port, saveDir]() {
         try {
             server_ssl_ctx_ = std::make_unique<boost::asio::ssl::context>(boost::asio::ssl::context::tlsv13_server);
@@ -85,7 +130,14 @@ void NetworkBridge::startServer(uint16_t port, const QString& saveDir) {
     });
 }
 
+/*!
+ * @brief Streams an encrypted blob to a remote cloud vault node over mTLS 1.3.
+ * @param host     Remote cloud node hostname or IP address.
+ * @param port     Remote cloud node TCP port.
+ * @param filePath Local path to the encrypted file to transmit.
+ */
 void NetworkBridge::sendFile(const QString& host, uint16_t port, const QString& filePath) {
+    // Execute client TLS setup and async transfer on the dedicated Asio network thread
     boost::asio::post(io_ctx_, [this, host, port, filePath]() {
         try {
             client_ssl_ctx_ = std::make_unique<boost::asio::ssl::context>(boost::asio::ssl::context::tlsv13_client);
@@ -117,11 +169,20 @@ void NetworkBridge::sendFile(const QString& host, uint16_t port, const QString& 
     });
 }
 
+//
+// Hardened RegTech Egress Pipeline
+//
+
+/*!
+ * @brief Generates a synthetic Egyptian banking CSV batch asynchronously on `cpu_pool_`.
+ * @param rowCount Number of synthetic transaction rows to generate.
+ */
 void NetworkBridge::generateSyntheticBatch(quint64 rowCount) {
     boost::asio::post(cpu_pool_, [this, rowCount]() {
         try {
             std::filesystem::path path;
             {
+                // Serialize access to gateway_engine_ across concurrent CPU pool tasks
                 std::lock_guard<std::mutex> lock(gateway_mutex_);
                 emit logMessage(QString("[GATEWAY] Generating %1 synthetic Egyptian banking transactions...").arg(rowCount));
                 path = gateway_engine_->generate_synthetic_cbe_batch(static_cast<std::size_t>(rowCount));
@@ -134,6 +195,14 @@ void NetworkBridge::generateSyntheticBatch(quint64 rowCount) {
     });
 }
 
+/*!
+ * @brief Runs the full bank egress pipeline (PII tokenization, 64 KiB padding, AES-256-GCM BVL3
+ *        encryption, RFC 3394 DEK wrapping, and 2-of-3 erasure coding) on `cpu_pool_`, then hands
+ *        the resulting ciphertext artifact to `sendFile()` for mTLS upload.
+ * @param host    Remote cloud vault hostname or IP address.
+ * @param port    Remote cloud vault TCP port.
+ * @param csvPath Local path to the raw banking transaction CSV.
+ */
 void NetworkBridge::ingestAndOffloadCsv(const QString& host, uint16_t port, const QString& csvPath) {
     boost::asio::post(cpu_pool_, [this, host, port, csvPath]() {
         try {
@@ -164,6 +233,7 @@ void NetworkBridge::ingestAndOffloadCsv(const QString& host, uint16_t port, cons
                 artifact.records_per_sec,
                 QString::fromStdString(artifact.blob_name));
 
+            // Hand off the encrypted blob to the Asio network thread for mTLS 1.3 streaming
             sendFile(host, port, QString::fromStdString(artifact.encrypted_file_path.string()));
         } catch (const std::exception& e) {
             emit logMessage(QString("[GATEWAY ERROR] %1").arg(e.what()));
@@ -172,10 +242,20 @@ void NetworkBridge::ingestAndOffloadCsv(const QString& host, uint16_t port, cons
     });
 }
 
+//
+// Ed25519 Quorum & Auditor Operations
+//
+
+/*!
+ * @brief Installs an officer's Ed25519 `.pub` key into the gateway's public-key-only directory
+ *        and reloads the quorum verifier.
+ * @param pubKeyPath Filesystem path to the officer's `.pub` public key file.
+ */
 void NetworkBridge::importOfficerPublicKey(const QString& pubKeyPath) {
     boost::asio::post(cpu_pool_, [this, pubKeyPath]() {
         try {
             const std::filesystem::path src(pubKeyPath.toStdString());
+            // Enforce public-key-only hygiene: never accept private key files into the gateway
             if (!std::filesystem::exists(src) || src.extension() != ".pub") {
                 throw std::runtime_error("Select a valid officer Ed25519 public key file (*.pub)");
             }
@@ -203,6 +283,11 @@ void NetworkBridge::importOfficerPublicKey(const QString& pubKeyPath) {
     });
 }
 
+/*!
+ * @brief Generates a fresh nonce and UTC expiry bound to the target token and candidate blobs,
+ *        formatting offline `officer-sign` CLI commands for air-gapped compliance officers.
+ * @param identifier Customer name, National ID, IBAN, or existing `TOK_...` token.
+ */
 void NetworkBridge::prepareReleaseChallenge(const QString& identifier) {
     boost::asio::post(cpu_pool_, [this, identifier]() {
         try {
@@ -258,6 +343,15 @@ void NetworkBridge::prepareReleaseChallenge(const QString& identifier) {
     });
 }
 
+/*!
+ * @brief Verifies M-of-N detached Ed25519 officer signatures on `cpu_pool_`, unwraps the DEK,
+ *        reconstructs from erasure shards if needed, and emits the re-hydrated CSV + cloud hex proof.
+ * @param identifier        Customer identifier or `TOK_...` token to query.
+ * @param cloudDir          Directory containing encrypted cloud vault blobs.
+ * @param detachedApprovals Pairs of `(officer_id, 128-hex Ed25519 signature)`.
+ * @param challengeNonce    Nonce from the active release challenge (prevents replay).
+ * @param expiresUtc        UTC expiration timestamp bound into the signed payload.
+ */
 void NetworkBridge::queryAuditorRecords(const QString& identifier,
                                         const QString& cloudDir,
                                         const QList<QPair<QString, QString>>& detachedApprovals,

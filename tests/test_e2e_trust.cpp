@@ -1,3 +1,9 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: tests/test_e2e_trust.cpp
+    Purpose: End-to-end mTLS file transfer integration test verifying dynamic
+             peer trust admission and live revocation between ClientNode and ServerNode.
+*/
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +23,11 @@ namespace {
 namespace fs = std::filesystem;
 namespace net = boost::asio;
 
+/*!
+    Scoped temporary directory fixture for an isolated E2E peer workspace.
+    Creates a unique directory under the system temp folder on construction
+    and removes it recursively on destruction.
+*/
 class E2ETestDir {
 public:
     explicit E2ETestDir(const std::string& prefix) {
@@ -28,12 +39,15 @@ public:
         std::error_code ec;
         fs::remove_all(path_, ec);
     }
+    //! Return the root directory path.
     fs::path path() const { return path_; }
+    //! Return the path of a named file inside this temporary directory.
     fs::path file(const std::string& name) const { return path_ / name; }
 private:
-    fs::path path_;
+    fs::path path_; //!< Root path of the temporary test workspace.
 };
 
+//! Generate a self-signed identity certificate and private key inside the given directory.
 void create_identity(const fs::path& dir, const std::string& name) {
     auto old_path = fs::current_path();
     fs::current_path(dir);
@@ -41,6 +55,7 @@ void create_identity(const fs::path& dir, const std::string& name) {
     fs::current_path(old_path);
 }
 
+//! Configure a TLS 1.3 server SSL context with mutual certificate verification backed by a TrustStore.
 void configure_server_ctx(net::ssl::context& ctx, const fs::path& dir, std::shared_ptr<trust::TrustStore> store) {
     ctx.set_options(net::ssl::context::default_workarounds | net::ssl::context::no_sslv2 | net::ssl::context::no_sslv3);
     ctx.use_certificate_chain_file((dir / identity::CERT_FILE).string());
@@ -49,6 +64,7 @@ void configure_server_ctx(net::ssl::context& ctx, const fs::path& dir, std::shar
     ctx.set_verify_callback(tls_trust::make_verifier(std::move(store), "[SERVER]", "sender"));
 }
 
+//! Configure a TLS 1.3 client SSL context with peer certificate verification backed by a TrustStore.
 void configure_client_ctx(net::ssl::context& ctx, const fs::path& dir, std::shared_ptr<trust::TrustStore> store) {
     ctx.set_options(net::ssl::context::default_workarounds | net::ssl::context::no_sslv2 | net::ssl::context::no_sslv3);
     ctx.use_certificate_chain_file((dir / identity::CERT_FILE).string());
@@ -59,6 +75,11 @@ void configure_client_ctx(net::ssl::context& ctx, const fs::path& dir, std::shar
 
 } // namespace
 
+//
+// End-to-End Mutual TLS Trust Lifecycle
+//
+
+//! Verify reject-before-trust, transfer-after-trust, and immediate-rejection-after-revocation over loopback mTLS.
 TEST(E2ETrust, FullTrustCycle) {
     E2ETestDir alice_dir("alice"), bob_dir("bob");
     create_identity(alice_dir.path(), "alice");

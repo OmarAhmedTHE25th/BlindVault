@@ -1,22 +1,45 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: gui/main_gui.cpp
+    Purpose: Qt6 desktop application entry point, window icon setup, Fusion theme styling,
+             and MainWindow event loop bootstrap.
+*/
+
 #include <QApplication>
 #include "main_window.hpp"
 #include <QIcon>
 #include <QStyleFactory>
 
+//
+// Application Entry Point
+//
+
+/*!
+ * @brief Initializes the Qt6 GUI application, applies the Fusion style and custom stylesheet,
+ *        and launches the BlindVault desktop window.
+ * @param argc Command-line argument count.
+ * @param argv Command-line argument vector.
+ * @return Exit code returned by `QApplication::exec()`.
+ */
 int main(int argc, char* argv[]) {
+    // Organization and application names anchor QStandardPaths::AppDataLocation consistently
     QCoreApplication::setOrganizationName("BlindVault");
     QCoreApplication::setApplicationName("BlindVault");
     QApplication app(argc, argv);
 
+    // Load multi-resolution icons from Qt resources for crisp taskbar and HiDPI rendering
     QIcon appIcon;
     appIcon.addFile(":/icons/blindvault_icon_32.png", QSize(32, 32));
     appIcon.addFile(":/icons/blindvault_icon_64.png", QSize(64, 64));
     appIcon.addFile(":/icons/blindvault_icon_256.png", QSize(256, 256));
     app.setWindowIcon(appIcon);
+
+    // Force Fusion style so custom QSS renders uniformly across Windows, macOS, and Linux
     if (auto* fusion = QStyleFactory::create("Fusion")) {
         QApplication::setStyle(fusion);
     }
 
+    // Application-wide flat RegTech QSS theme (cards, tabs, inputs, buttons, tables, log pane)
     const QString modernStyle = R"(
     /* Global Base */
     QWidget {

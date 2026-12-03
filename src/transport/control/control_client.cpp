@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/transport/control/control_client.cpp
+    Purpose: Implementation of the control-plane HTTP/WebSocket client, Ed25519 UDP endpoint
+             reflector verifier, and zero-knowledge fallback relay TCP-over-WebSocket bridge.
+*/
+
 #include "control_client.hpp"
 
 #define BOOST_JSON_NO_LIB
@@ -52,9 +59,14 @@ using udp = net::ip::udp;
 
 namespace {
 
-constexpr std::array<uint8_t, 4> BVST_MAGIC = {'B', 'V', 'S', 'T'};
-constexpr std::size_t RELAY_CHUNK_BYTES = 65536;
+//
+// Internal Constants, Encoding & TLS/WebSocket Helpers
+//
 
+constexpr std::array<uint8_t, 4> BVST_MAGIC = {'B', 'V', 'S', 'T'}; //!< 4-byte wire magic prefix for BlindVault STUN-like UDP reflection packets.
+constexpr std::size_t RELAY_CHUNK_BYTES = 65536;                    //!< Maximum single TCP read size forwarded per binary WebSocket relay frame.
+
+//! Encodes raw bytes as a lowercase hexadecimal string.
 std::string bytes_to_lower_hex(const uint8_t* data, std::size_t len) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
@@ -66,6 +78,7 @@ std::string bytes_to_lower_hex(const uint8_t* data, std::size_t len) {
     return out;
 }
 
+//! Encodes raw bytes using standard RFC 4648 Base64 with `=` padding.
 std::string base64_encode(const uint8_t* data, std::size_t len) {
     static constexpr char kTable[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -86,6 +99,7 @@ std::string base64_encode(const uint8_t* data, std::size_t len) {
     return out;
 }
 
+//! Strictly decodes standard RFC 4648 Base64, rejecting invalid lengths, characters, or misplaced padding.
 std::vector<uint8_t> base64_decode(std::string_view input) {
     while (!input.empty() && (input.back() == '\r' || input.back() == '\n' || input.back() == ' ')) {
         input.remove_suffix(1);
@@ -131,6 +145,7 @@ std::vector<uint8_t> base64_decode(std::string_view input) {
     return out;
 }
 
+//! OpenSSL `PEM_read_bio_PrivateKey` password callback supplying an in-memory passphrase without terminal prompts.
 int pem_passphrase_cb(char* buf, int size, int /*rwflag*/, void* userdata) {
     const auto* pass = static_cast<const std::string*>(userdata);
     if (!pass || size <= 0) return 0;
@@ -139,6 +154,7 @@ int pem_passphrase_cb(char* buf, int size, int /*rwflag*/, void* userdata) {
     return n;
 }
 
+//! Configures a TLS client context with system root CAs, an optional custom CA file, and strict peer verification.
 void configure_client_ssl_ctx(ssl::context& ctx, const std::string& ca_file) {
     ctx.set_default_verify_paths();
     if (!ca_file.empty()) {
@@ -147,9 +163,20 @@ void configure_client_ssl_ctx(ssl::context& ctx, const std::string& ca_file) {
     ctx.set_verify_mode(ssl::verify_peer);
 }
 
-using PlainWsStream = websocket::stream<beast::tcp_stream>;
-using TlsWsStream = websocket::stream<beast::ssl_stream<beast::tcp_stream>>;
+using PlainWsStream = websocket::stream<beast::tcp_stream>;                      //!< Plaintext WebSocket stream (`ws://`).
+using TlsWsStream = websocket::stream<beast::ssl_stream<beast::tcp_stream>>;     //!< TLS-encrypted WebSocket stream (`wss://`).
 
+/*!
+ * @brief Resolves, connects, optionally performs TLS with SNI + hostname verification,
+ *        and completes the HTTP Upgrade handshake for a plain or TLS WebSocket stream.
+ * @tparam WsStream     Either `PlainWsStream` or `TlsWsStream`.
+ * @param ioc           Asio I/O context for DNS resolution and stream construction.
+ * @param ep            Parsed control-plane host, port, and TLS flag.
+ * @param target        HTTP request target path (e.g., `"/ws/control"` or `"/ws/relay/<id>"`).
+ * @param bearer_token  Optional Bearer token injected into the `Authorization` upgrade header.
+ * @param ssl_ctx       Required client SSL context when `WsStream` is `TlsWsStream`.
+ * @return Connected and upgraded WebSocket stream.
+ */
 template <typename WsStream>
 std::unique_ptr<WsStream> connect_ws_stream(net::io_context& ioc,
                                             const ControlEndpoint& ep,
@@ -164,6 +191,7 @@ std::unique_ptr<WsStream> connect_ws_stream(net::io_context& ioc,
         auto ws = std::make_unique<PlainWsStream>(ioc);
         beast::get_lowest_layer(*ws).expires_after(std::chrono::seconds(15));
         beast::get_lowest_layer(*ws).connect(results);
+        // Disable stream-level timeouts after connect so long-lived control/relay sessions manage their own deadlines
         beast::get_lowest_layer(*ws).expires_never();
         if (!bearer_token.empty()) {
             ws->set_option(websocket::stream_base::decorator(
@@ -175,6 +203,7 @@ std::unique_ptr<WsStream> connect_ws_stream(net::io_context& ioc,
         return ws;
     } else {
         auto ws = std::make_unique<TlsWsStream>(ioc, *ssl_ctx);
+        // Set TLS SNI and RFC 6125 hostname verification before initiating the handshake
         if (!SSL_set_tlsext_host_name(ws->next_layer().native_handle(), ep.host.c_str())) {
             throw std::runtime_error("ControlClient: failed setting TLS SNI host");
         }
@@ -194,24 +223,31 @@ std::unique_ptr<WsStream> connect_ws_stream(net::io_context& ioc,
     }
 }
 
+/*!
+ * @brief Launches bidirectional async forwarding between a binary WebSocket stream and a local TCP socket.
+ * @note Either side encountering EOF, error, or a non-binary WebSocket frame triggers coordinated shutdown of both legs.
+ */
 template <typename WsStream>
 void start_pump_ws_and_tcp(std::shared_ptr<WsStream> ws,
                            std::shared_ptr<tcp::socket> sock) {
     ws->binary(true);
     ws->read_message_max(RELAY_CHUNK_BYTES * 2);
 
+    //! Shared async state keeping both read/write loops alive until coordinated teardown.
     struct PumpState : std::enable_shared_from_this<PumpState> {
-        std::shared_ptr<WsStream> ws;
-        std::shared_ptr<tcp::socket> sock;
-        std::array<uint8_t, RELAY_CHUNK_BYTES> tcp_buf{};
-        beast::flat_buffer ws_buf;
-        std::atomic<bool> closing{false};
+        std::shared_ptr<WsStream> ws;                      //!< Relay WebSocket leg.
+        std::shared_ptr<tcp::socket> sock;                 //!< Local loopback TCP leg.
+        std::array<uint8_t, RELAY_CHUNK_BYTES> tcp_buf{};  //!< Staging buffer for TCP -> WebSocket reads.
+        beast::flat_buffer ws_buf;                         //!< Dynamic buffer for WebSocket -> TCP reads.
+        std::atomic<bool> closing{false};                  //!< Idempotent shutdown guard shared across both loops.
 
+        //! Starts both independent directional read loops concurrently.
         void start() {
             read_tcp();
             read_ws();
         }
 
+        //! Idempotently closes the TCP socket, cancels pending WebSocket I/O, and sends a normal WS close frame.
         void shutdown() {
             if (closing.exchange(true)) return;
             beast::error_code ec;
@@ -222,6 +258,7 @@ void start_pump_ws_and_tcp(std::shared_ptr<WsStream> ws,
             ws->async_close(websocket::close_code::normal, [self](const beast::error_code&) {});
         }
 
+        //! Reads raw bytes from the local TCP socket and forwards them as binary WebSocket frames.
         void read_tcp() {
             if (closing.load()) return;
             auto self = this->shared_from_this();
@@ -245,12 +282,14 @@ void start_pump_ws_and_tcp(std::shared_ptr<WsStream> ws,
                 });
         }
 
+        //! Reads binary WebSocket frames from the relay and writes their opaque payload to the local TCP socket.
         void read_ws() {
             if (closing.load()) return;
             auto self = this->shared_from_this();
             ws->async_read(
                 ws_buf,
                 [self](const beast::error_code& ec, std::size_t) {
+                    // Reject unexpected text frames on the binary relay channel
                     if (ec || self->closing.load() || !self->ws->got_binary()) {
                         self->shutdown();
                         return;
@@ -276,6 +315,7 @@ void start_pump_ws_and_tcp(std::shared_ptr<WsStream> ws,
     st->start();
 }
 
+//! Starts the bidirectional WS/TCP pump and drives `ioc` to completion.
 template <typename WsStream>
 void pump_ws_and_tcp(std::shared_ptr<WsStream> ws,
                      std::shared_ptr<tcp::socket> sock,
@@ -284,6 +324,7 @@ void pump_ws_and_tcp(std::shared_ptr<WsStream> ws,
     ioc.run();
 }
 
+//! Serializes a list of EndpointHint entries to a JSON array for invite messages.
 json::array endpoints_to_json(const std::vector<EndpointHint>& endpoints) {
     json::array arr;
     for (const auto& ep : endpoints) {
@@ -296,6 +337,7 @@ json::array endpoints_to_json(const std::vector<EndpointHint>& endpoints) {
     return arr;
 }
 
+//! Deserializes a JSON array of endpoint objects, skipping malformed or zero-port entries.
 std::vector<EndpointHint> json_to_endpoints(const json::value& val) {
     std::vector<EndpointHint> out;
     if (!val.is_array()) return out;
@@ -320,6 +362,7 @@ std::vector<EndpointHint> json_to_endpoints(const json::value& val) {
     return out;
 }
 
+//! Extracts a PeerMatch payload from a `PEER_MATCHED` control-plane JSON object.
 PeerMatch parse_peer_matched(const json::object& obj) {
     PeerMatch match;
     if (const auto* fp = obj.if_contains("peer_fingerprint"); fp && fp->is_string()) {
@@ -335,6 +378,10 @@ PeerMatch parse_peer_matched(const json::object& obj) {
 }
 
 } // namespace
+
+//
+// Control Endpoint URL Parsing
+//
 
 std::string ControlEndpoint::host_header() const {
     const bool is_default =
@@ -357,10 +404,12 @@ ControlEndpoint parse_control_url(std::string_view url) {
         throw std::runtime_error("ControlClient: URL must use http://, https://, ws://, or wss://");
     }
 
+    // Strip any path suffix; callers supply explicit API/WebSocket target paths
     if (const std::size_t slash = rest.find('/'); slash != std::string_view::npos) {
         rest = rest.substr(0, slash);
     }
 
+    // Handle bracketed IPv6 literals ([::1]:8443) before falling back to host:port
     if (!rest.empty() && rest.front() == '[') {
         const std::size_t close = rest.find(']');
         if (close == std::string_view::npos) {
@@ -383,22 +432,32 @@ ControlEndpoint parse_control_url(std::string_view url) {
     return ep;
 }
 
+//
+// ControlClient Internal Implementation
+//
+
 struct ControlClient::Impl {
+    //! RAII unique_ptr deleter alias for OpenSSL `EVP_PKEY` handles.
     using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 
-    ControlEndpoint endpoint;
-    std::string ca_file;
-    PkeyPtr priv_key{nullptr, &EVP_PKEY_free};
-    std::string public_key_pem;
-    std::string fingerprint_hex;
-    int heartbeat_sec = 20;
+    ControlEndpoint endpoint;                          //!< Parsed control-plane host, port, and TLS flag.
+    std::string ca_file;                               //!< Optional custom CA bundle path for TLS verification.
+    PkeyPtr priv_key{nullptr, &EVP_PKEY_free};         //!< Node's EC P-256 identity private key.
+    std::string public_key_pem;                        //!< Exported SPKI PEM sent in `HELLO`.
+    std::string fingerprint_hex;                       //!< Lowercase hex SHA-256 of SPKI DER (control-plane peer ID).
+    int heartbeat_sec = 20;                            //!< Keepalive `PING` interval negotiated during `AUTH_OK`.
 
-    net::io_context ioc;
-    std::unique_ptr<ssl::context> ssl_ctx;
+    net::io_context ioc;                               //!< Dedicated Asio I/O context for the `/ws/control` stream.
+    std::unique_ptr<ssl::context> ssl_ctx;             //!< Client TLS context when connected over `wss://`.
     std::variant<std::monostate,
                  std::unique_ptr<PlainWsStream>,
-                 std::unique_ptr<TlsWsStream>> ws_conn;
+                 std::unique_ptr<TlsWsStream>> ws_conn; //!< Active plaintext or TLS WebSocket stream (or disconnected).
 
+    /*!
+     * @brief Reads the EC P-256 PEM private key from disk, scrubs secret buffers, and derives SPKI PEM + SHA-256 fingerprint.
+     * @param key_path   Filesystem path to the PEM private key.
+     * @param passphrase Optional passphrase (cleansed in memory immediately after PEM parsing).
+     */
     void load_identity_key(const std::filesystem::path& key_path, std::string passphrase) {
         std::ifstream in(key_path, std::ios::binary);
         if (!in) {
@@ -410,6 +469,7 @@ struct ControlClient::Impl {
         EVP_PKEY* raw = PEM_read_bio_PrivateKey(
             bio.get(), nullptr, passphrase.empty() ? nullptr : &pem_passphrase_cb,
             passphrase.empty() ? nullptr : &passphrase);
+        // Zero raw PEM bytes and passphrase from heap memory immediately after decoding
         OPENSSL_cleanse(pem.data(), pem.size());
         OPENSSL_cleanse(passphrase.data(), passphrase.size());
         if (!raw) {
@@ -444,6 +504,7 @@ struct ControlClient::Impl {
         fingerprint_hex = bytes_to_lower_hex(digest.data(), digest.size());
     }
 
+    //! Signs a raw server challenge nonce using ECDSA-SHA256 and returns the DER signature in Base64.
     std::string sign_nonce_b64(const std::vector<uint8_t>& nonce) const {
         using MdCtx = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
         MdCtx mctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
@@ -466,6 +527,7 @@ struct ControlClient::Impl {
         return base64_encode(sig.data(), sig.size());
     }
 
+    //! Serializes and synchronously writes a JSON object as a text WebSocket frame.
     void send_json(const json::object& obj) {
         const std::string text = json::serialize(obj);
         if (auto* plain = std::get_if<std::unique_ptr<PlainWsStream>>(&ws_conn)) {
@@ -479,6 +541,13 @@ struct ControlClient::Impl {
         }
     }
 
+    /*!
+     * @brief Waits for the next non-`PONG` JSON object from `/ws/control` up to `timeout`,
+     *        sending periodic `PING` frames to keep the session alive during long waits.
+     * @param timeout Total deadline across ignored `PONG` frames.
+     * @return Parsed JSON message object.
+     * @throws std::runtime_error On timeout, transport error, malformed JSON, or server `ERROR` frame.
+     */
     json::object read_json_with_keepalives(std::chrono::milliseconds timeout) {
         if (std::holds_alternative<std::monostate>(ws_conn)) {
             throw std::runtime_error("ControlClient: WebSocket not connected");
@@ -500,6 +569,7 @@ struct ControlClient::Impl {
             net::steady_timer hb_timer{ioc};
             std::atomic<bool> finished{false};
 
+            // Schedule recurring PING heartbeats while blocked on async_read
             std::function<void()> schedule_hb = [&]() {
                 if (finished.load()) return;
                 const auto interval = std::chrono::seconds(std::max(1, heartbeat_sec));
@@ -568,6 +638,7 @@ struct ControlClient::Impl {
                 throw std::runtime_error("ControlClient: empty control read");
             }
             const auto* t = parsed->if_contains("type");
+            // Silently consume keepalive PONGs and continue waiting for an application frame
             if (t && t->is_string() && t->as_string() == "PONG") {
                 continue;
             }
@@ -586,6 +657,10 @@ struct ControlClient::Impl {
         }
     }
 };
+
+//
+// ControlClient Lifecycle & Server Discovery
+//
 
 ControlClient::ControlClient(std::string control_url,
                              const std::filesystem::path& identity_key_path,
@@ -632,6 +707,7 @@ ServerInfo ControlClient::fetch_server_info() {
         ssl::context ssl_ctx{ssl::context::tls_client};
         configure_client_ssl_ctx(ssl_ctx, impl_->ca_file);
         beast::ssl_stream<beast::tcp_stream> stream{ioc, ssl_ctx};
+        // Enforce SNI and hostname matching before connecting over HTTPS
         if (!SSL_set_tlsext_host_name(stream.native_handle(), impl_->endpoint.host.c_str())) {
             throw std::runtime_error("ControlClient: failed setting TLS SNI host");
         }
@@ -678,13 +754,19 @@ ServerInfo ControlClient::fetch_server_info() {
     return info;
 }
 
+//
+// UDP Endpoint Reflection & Ed25519 Verification
+//
+
 std::optional<ReflectedEndpoint> ControlClient::verify_udp_reflection_packet(
     const std::vector<uint8_t>& packet,
     std::string_view ed25519_pubkey_b64,
     const std::array<uint8_t, 16>& expected_nonce) {
+    // Wire layout: [4B "BVST"][16B nonce][1B ip_ver (4|6)][4|16B ip][2B BE port][8B BE ts][64B Ed25519 sig]
     // Minimal length (IPv4): 4 + 16 + 1 + 4 + 2 + 8 + 64 = 99 bytes
     if (packet.size() < 99) return std::nullopt;
     if (!std::equal(BVST_MAGIC.begin(), BVST_MAGIC.end(), packet.begin())) return std::nullopt;
+    // Constant-time nonce comparison prevents spoofed or replayed reflection datagrams
     if (CRYPTO_memcmp(packet.data() + 4, expected_nonce.data(), expected_nonce.size()) != 0) {
         return std::nullopt;
     }
@@ -715,6 +797,7 @@ std::optional<ReflectedEndpoint> ControlClient::verify_udp_reflection_packet(
               &EVP_PKEY_free);
     MdCtx mctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
     if (!pkey || !mctx) return std::nullopt;
+    // Ed25519 uses PureEdDSA (null digest) over the entire signed body prefix
     if (EVP_DigestVerifyInit(mctx.get(), nullptr, nullptr, nullptr, pkey.get()) <= 0) {
         return std::nullopt;
     }
@@ -767,11 +850,13 @@ std::optional<ReflectedEndpoint> ControlClient::probe_udp_endpoint(
         const udp::endpoint remote_ep = *resolved.begin();
         udp::socket sock{ioc, udp::endpoint(remote_ep.protocol(), local_port)};
 
+        // Generate a fresh 128-bit cryptographic nonce to bind the signed reflection response to this probe
         std::array<uint8_t, 16> nonce{};
         if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) {
             return std::nullopt;
         }
 
+        // Probe packet layout: [4B "BVST"][16B nonce]
         std::array<uint8_t, 20> probe{};
         std::copy(BVST_MAGIC.begin(), BVST_MAGIC.end(), probe.begin());
         std::copy(nonce.begin(), nonce.end(), probe.begin() + 4);
@@ -809,6 +894,10 @@ std::optional<ReflectedEndpoint> ControlClient::probe_udp_endpoint(
     }
 }
 
+//
+// WebSocket Authentication, Invites & Signaling
+//
+
 void ControlClient::connect_and_authenticate(const std::optional<ReflectedEndpoint>& observed) {
     close();
     if (impl_->endpoint.use_tls) {
@@ -821,6 +910,7 @@ void ControlClient::connect_and_authenticate(const std::optional<ReflectedEndpoi
             impl_->ioc, impl_->endpoint, "/ws/control", "", nullptr);
     }
 
+    // Step 1: Announce our SPKI PEM public key and optional reflected external endpoint
     json::object hello;
     hello["type"] = "HELLO";
     hello["public_key"] = impl_->public_key_pem;
@@ -831,6 +921,7 @@ void ControlClient::connect_and_authenticate(const std::optional<ReflectedEndpoi
     }
     impl_->send_json(hello);
 
+    // Step 2: Receive server CHALLENGE and verify it derived the same SPKI SHA-256 fingerprint
     const auto chal = impl_->read_json_with_keepalives(std::chrono::seconds(15));
     const auto* ctype = chal.if_contains("type");
     if (!ctype || !ctype->is_string() || ctype->as_string() != "CHALLENGE") {
@@ -845,6 +936,7 @@ void ControlClient::connect_and_authenticate(const std::optional<ReflectedEndpoi
         throw std::runtime_error("ControlClient: server fingerprint mismatch during challenge");
     }
 
+    // Step 3: Prove possession of the EC P-256 private key by signing the server's nonce
     const std::vector<uint8_t> nonce = base64_decode(std::string_view(nonce_b64->as_string()));
     const std::string sig_b64 = impl_->sign_nonce_b64(nonce);
 
@@ -853,6 +945,7 @@ void ControlClient::connect_and_authenticate(const std::optional<ReflectedEndpoi
         {"signature", sig_b64}
     });
 
+    // Step 4: Expect AUTH_OK and adopt the server's heartbeat cadence
     const auto auth_res = impl_->read_json_with_keepalives(std::chrono::seconds(15));
     const auto* atype = auth_res.if_contains("type");
     if (!atype || !atype->is_string()) {
@@ -1072,6 +1165,10 @@ void ControlClient::close() {
     impl_->ws_conn = std::monostate{};
 }
 
+//
+// Zero-Knowledge Fallback Relay TCP Bridge
+//
+
 void RelayTcpBridge::bridge_to_local_server(const std::string& control_url,
                                             const std::string& session_id,
                                             const std::string& token,
@@ -1080,6 +1177,7 @@ void RelayTcpBridge::bridge_to_local_server(const std::string& control_url,
     const ControlEndpoint ep = parse_control_url(control_url);
     const std::string target = "/ws/relay/" + session_id;
 
+    // Connect to the local ServerNode first so we never open a relay leg to an unreachable server
     net::io_context ioc;
     auto sock = std::make_shared<tcp::socket>(ioc);
     sock->connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), local_server_port));
@@ -1098,20 +1196,20 @@ void RelayTcpBridge::bridge_to_local_server(const std::string& control_url,
 }
 
 struct RelayTcpBridge::LocalRelayProxy::Impl {
-    ControlEndpoint ep;
-    std::string target;
-    std::string token;
-    std::string ca_file;
+    ControlEndpoint ep;                       //!< Parsed control-plane endpoint for the relay WebSocket.
+    std::string target;                       //!< WebSocket upgrade path (`/ws/relay/{session_id}`).
+    std::string token;                        //!< Bearer token authorizing the relay session.
+    std::string ca_file;                      //!< Optional custom CA bundle path for WSS verification.
 
-    net::io_context ioc;
-    tcp::acceptor acceptor{ioc};
-    std::unique_ptr<ssl::context> ssl_ctx;
-    std::shared_ptr<PlainWsStream> plain_ws;
-    std::shared_ptr<TlsWsStream> tls_ws;
-    std::shared_ptr<tcp::socket> active_sock;
-    std::uint16_t bound_port = 0;
-    std::thread worker;
-    std::atomic<bool> stopped{false};
+    net::io_context ioc;                      //!< Dedicated I/O context driven by `worker`.
+    tcp::acceptor acceptor{ioc};              //!< Single-use loopback TCP acceptor on `127.0.0.1:0`.
+    std::unique_ptr<ssl::context> ssl_ctx;    //!< Client TLS context when the relay uses `wss://`.
+    std::shared_ptr<PlainWsStream> plain_ws;  //!< Plaintext relay WebSocket stream (if `!ep.use_tls`).
+    std::shared_ptr<TlsWsStream> tls_ws;      //!< TLS relay WebSocket stream (if `ep.use_tls`).
+    std::shared_ptr<tcp::socket> active_sock; //!< Accepted local ClientNode socket being pumped to the relay.
+    std::uint16_t bound_port = 0;             //!< Ephemeral loopback port assigned to `acceptor`.
+    std::thread worker;                       //!< Background thread executing `ioc.run()`.
+    std::atomic<bool> stopped{false};         //!< Idempotent shutdown guard for `stop()`.
 };
 
 RelayTcpBridge::LocalRelayProxy::LocalRelayProxy(const std::string& control_url,
@@ -1124,6 +1222,7 @@ RelayTcpBridge::LocalRelayProxy::LocalRelayProxy(const std::string& control_url,
     impl_->token = token;
     impl_->ca_file = ca_file;
 
+    // Bind exclusively to 127.0.0.1 with backlog 1 so only the local ClientNode can connect
     tcp::endpoint bind_ep(net::ip::make_address("127.0.0.1"), 0);
     impl_->acceptor.open(bind_ep.protocol());
     impl_->acceptor.set_option(net::socket_base::reuse_address(true));
@@ -1131,6 +1230,7 @@ RelayTcpBridge::LocalRelayProxy::LocalRelayProxy(const std::string& control_url,
     impl_->acceptor.listen(1);
     impl_->bound_port = impl_->acceptor.local_endpoint().port();
 
+    // Establish the upstream relay WebSocket synchronously before returning the local port
     if (impl_->ep.use_tls) {
         impl_->ssl_ctx = std::make_unique<ssl::context>(ssl::context::tls_client);
         configure_client_ssl_ctx(*impl_->ssl_ctx, impl_->ca_file);
@@ -1146,6 +1246,7 @@ RelayTcpBridge::LocalRelayProxy::LocalRelayProxy(const std::string& control_url,
     impl_->ioc.restart();
     auto sock = std::make_shared<tcp::socket>(impl_->ioc);
     impl_->acceptor.async_accept(*sock, [this, sock](const beast::error_code& ec) {
+        // Close the listener immediately after accepting the single local ClientNode connection
         beast::error_code ignored;
         impl_->acceptor.close(ignored);
         if (ec || impl_->stopped.load()) return;
@@ -1182,6 +1283,7 @@ void RelayTcpBridge::LocalRelayProxy::join() {
 
 void RelayTcpBridge::LocalRelayProxy::stop() {
     if (impl_->stopped.exchange(true)) return;
+    // Dispatch teardown onto the worker's io_context to avoid concurrent socket/acceptor races
     net::post(impl_->ioc, [p = impl_.get()]() {
         beast::error_code ec;
         p->acceptor.cancel(ec);

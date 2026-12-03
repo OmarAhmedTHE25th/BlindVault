@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: benchmarks/bench_vault.cpp
+    Purpose: Google Benchmark micro- and macro-benchmarks measuring CSV PII tokenization,
+             64 KiB-padded AES-256-GCM encryption, 2-of-3 XOR erasure coding, and full egress offload.
+*/
+
 #include <benchmark/benchmark.h>
 #include <chrono>
 #include <filesystem>
@@ -13,34 +20,59 @@
 
 namespace fs = std::filesystem;
 
+//
+// Benchmark Fixtures & Helpers
+//
+
 namespace {
 
+/*!
+ * @brief RAII temporary directory isolated per benchmark invocation.
+ *
+ * Creates a uniquely named directory under `std::filesystem::temp_directory_path()` and
+ * recursively removes it on scope exit so benchmark runs leave no residual artifacts.
+ */
 class TempBenchDir {
 public:
+    //! Creates a fresh temporary directory tagged with @p tag and a random suffix.
     explicit TempBenchDir(const std::string& tag) {
         std::random_device rd;
         path_ = fs::temp_directory_path() / ("bv_bench_" + tag + "_" + std::to_string(rd()));
         fs::create_directories(path_);
     }
+
+    //! Best-effort recursive cleanup of the temporary directory.
     ~TempBenchDir() {
         std::error_code ec;
         fs::remove_all(path_, ec);
     }
+
+    //! Returns the absolute path to the temporary benchmark directory.
     const fs::path& path() const noexcept { return path_; }
 
 private:
-    fs::path path_;
+    fs::path path_; //!< Absolute path to the owned temporary directory
 };
 
-// In-memory shard sink so microbenchmarks can isolate CPU/crypto from disk I/O if desired
+/*!
+ * @brief No-op erasure shard backend used to isolate CPU/crypto costs from disk I/O.
+ */
 class NullShardBackend final : public vault_gateway::ErasureShardBackend {
 public:
+    //! Discards shard writes without touching disk.
     void write_shard(const fs::path&, std::size_t, const std::vector<uint8_t>&) override {}
+
+    //! Always returns `std::nullopt` (no shards persisted).
     std::optional<std::vector<uint8_t>> read_shard(const fs::path&, std::size_t) override {
         return std::nullopt;
     }
 };
 
+/*!
+ * @brief Generates an in-memory synthetic CBE transaction CSV string of @p rows records.
+ * @param rows Number of transaction rows to synthesize.
+ * @return Full CSV payload including header row.
+ */
 std::string make_synthetic_csv_string(std::size_t rows) {
     TempBenchDir tmp("seed");
     vault_gateway::GatewayEngine engine(tmp.path(), 2, nullptr, std::make_shared<NullShardBackend>());
@@ -51,7 +83,16 @@ std::string make_synthetic_csv_string(std::size_t rows) {
 
 } // namespace
 
-// 1. TokenVault RFC 4180 CSV Sanitization + HMAC-SHA256 PII Tokenization
+//
+// Microbenchmarks
+//
+
+/*!
+ * @brief Benchmarks RFC 4180 CSV sanitization and HMAC-SHA256 PII tokenization throughput.
+ * @param state Google Benchmark state (`range(0)` = row count).
+ * @note Re-initializes a clean `TokenVault` while timing is paused so every iteration measures
+ *       cold-cache tokenization rather than cached token hits.
+ */
 static void BM_TokenizeCsvBatch(benchmark::State& state) {
     const auto rows = static_cast<std::size_t>(state.range(0));
     const std::string raw_csv = make_synthetic_csv_string(rows);
@@ -59,6 +100,7 @@ static void BM_TokenizeCsvBatch(benchmark::State& state) {
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.path() / "master.kek");
 
     for (auto _ : state) {
+        // Exclude vault file cleanup and initialization from the timed region
         state.PauseTiming();
         const fs::path tok_file = dir.path() / "vault_tokens.enc";
         std::error_code ec;
@@ -77,7 +119,10 @@ static void BM_TokenizeCsvBatch(benchmark::State& state) {
 }
 BENCHMARK(BM_TokenizeCsvBatch)->Arg(1000)->Arg(10000)->Arg(50000)->Unit(benchmark::kMillisecond);
 
-// 2. 64 KiB CSPRNG Bucket Padding + AES-256-GCM (BVL2 + AAD)
+/*!
+ * @brief Benchmarks 64 KiB CSPRNG bucket padding + AES-256-GCM envelope encryption (BVL2 + AAD).
+ * @param state Google Benchmark state (`range(0)` = plaintext payload size in bytes).
+ */
 static void BM_EncryptEnvelope64KiB(benchmark::State& state) {
     const auto payload_bytes = static_cast<std::size_t>(state.range(0));
     std::string payload(payload_bytes, 'X');
@@ -96,7 +141,10 @@ BENCHMARK(BM_EncryptEnvelope64KiB)
     ->Arg(2 * 1024 * 1024)
     ->Unit(benchmark::kMicrosecond);
 
-// 3. 2-of-3 XOR Erasure Coding Split
+/*!
+ * @brief Benchmarks 2-of-3 XOR erasure coding shard splitting over contiguous ciphertext blobs.
+ * @param state Google Benchmark state (`range(0)` = input blob size in bytes).
+ */
 static void BM_ErasureSplit2of3(benchmark::State& state) {
     const auto blob_bytes = static_cast<std::size_t>(state.range(0));
     std::vector<uint8_t> blob(blob_bytes, 0xA5);
@@ -114,7 +162,17 @@ BENCHMARK(BM_ErasureSplit2of3)
     ->Arg(4 * 1024 * 1024)
     ->Unit(benchmark::kMicrosecond);
 
-// 4. Full End-to-End Bank Egress Offload Pipeline (Disk + Crypto + Index + Audit Chain)
+//
+// End-to-End Pipeline Benchmark
+//
+
+/*!
+ * @brief Benchmarks the complete bank egress offload pipeline (disk I/O, CSV tokenization,
+ *        BVL3 AEAD encryption, RFC 3394 DEK wrap, erasure sharding, blind index, and audit chain).
+ * @param state Google Benchmark state (`range(0)` = CSV row count).
+ * @note Each iteration creates a fresh `GatewayEngine` directory with timing paused to avoid
+ *       cross-iteration index growth skewing latency.
+ */
 static void BM_EndToEndOffloadPipeline(benchmark::State& state) {
     const auto rows = static_cast<std::size_t>(state.range(0));
     TempBenchDir seed_dir("e2e_seed");
@@ -123,6 +181,7 @@ static void BM_EndToEndOffloadPipeline(benchmark::State& state) {
     const auto csv_size = static_cast<int64_t>(fs::file_size(csv_path));
 
     for (auto _ : state) {
+        // Isolate each run in a fresh gateway workspace outside the timed region
         state.PauseTiming();
         TempBenchDir run_dir("e2e_run");
         vault_gateway::GatewayEngine engine(run_dir.path());

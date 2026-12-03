@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: gui/main_window.cpp
+    Purpose: Implementation of the Qt6 MainWindow UI, identity bootstrap dialogs, three
+             RegTech workflow tabs, and slot handlers wired to NetworkBridge signals.
+*/
+
 #include "main_window.hpp"
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -21,7 +28,12 @@
 #include "trust_store.hpp"
 #include "tokenizer.hpp"
 
+//
+// Internal UI & Path Helpers
+//
+
 namespace {
+//! Wraps a tab widget in a frameless, resizable QScrollArea for smaller viewports.
 QScrollArea* wrapInScrollArea(QWidget* content) {
     auto* scroll = new QScrollArea();
     scroll->setWidgetResizable(true);
@@ -31,6 +43,11 @@ QScrollArea* wrapInScrollArea(QWidget* content) {
     return scroll;
 }
 
+/*!
+ * @brief Resolves and creates the writable AppData directory holding node identity files.
+ * @return Platform-native path to the identity directory.
+ * @throws std::runtime_error if the directory cannot be created.
+ */
 std::filesystem::path getIdentityDirectory() {
     QString qPath = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir dir(qPath);
@@ -38,6 +55,7 @@ std::filesystem::path getIdentityDirectory() {
         throw std::runtime_error("cannot create identity directory: " + qPath.toStdString());
     }
 #ifdef _WIN32
+    // Preserve UTF-16 Windows paths without narrowing through UTF-8
     return std::filesystem::path(qPath.toStdWString());
 #else
     return {qPath.toStdString()};
@@ -45,6 +63,15 @@ std::filesystem::path getIdentityDirectory() {
 }
 } // namespace
 
+//
+// Construction & Node Identity Bootstrap
+//
+
+/*!
+ * @brief Initializes window geometry, constructs the UI, unlocks/generates the node identity,
+ *        and connects all `NetworkBridge` signals to their GUI slots.
+ * @param parent Optional Qt parent widget.
+ */
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent), bridge_(new NetworkBridge(this)) {
     setMinimumSize(1040, 700);
@@ -57,10 +84,12 @@ MainWindow::MainWindow(QWidget* parent)
     resize(targetSize);
     setupUi();
     if (!initializeIdentity()) {
+        // Defer close() to the event loop because calling close() inside the constructor has no effect
         QTimer::singleShot(0, this, &QWidget::close);
         return;
     }
 
+    // Cross-thread signals from NetworkBridge default to Qt::AutoConnection (queued to GUI thread)
     connect(bridge_, &NetworkBridge::logMessage, this, &MainWindow::onLogMessage);
     connect(bridge_, &NetworkBridge::transferProgress, this, &MainWindow::onTransferProgress);
     connect(bridge_, &NetworkBridge::transferCompleted, this, &MainWindow::onTransferCompleted);
@@ -75,6 +104,15 @@ MainWindow::MainWindow(QWidget* parent)
     refreshPeerList();
 }
 
+/*!
+ * @brief Ensures a valid local mTLS certificate/keypair exists and is unlocked.
+ *
+ * Cleans up interrupted `.tmp` or orphaned key/cert files, prompts the user to either create
+ * a new passphrase-protected identity or unlock an existing encrypted private key, displays
+ * the formatted SHA-256 fingerprint, and passes the unlocked passphrase to `bridge_`.
+ *
+ * @return True if identity initialization succeeded; false if the user cancelled or an error occurred.
+ */
 bool MainWindow::initializeIdentity() {
     const auto keyPath = getIdentityDirectory() / identity::KEY_FILE;
     const auto certPath = getIdentityDirectory() / identity::CERT_FILE;
@@ -92,6 +130,7 @@ bool MainWindow::initializeIdentity() {
     std::error_code tempCleanupError;
     std::filesystem::remove(keyTempPath, tempCleanupError);
     std::filesystem::remove(certTempPath, tempCleanupError);
+    // Discard half-written identity state if only one of cert/key is present on disk
     if (keyExists != certExists) {
         std::error_code ec;
         if (keyExists) std::filesystem::remove(keyPath, ec);
@@ -184,6 +223,11 @@ bool MainWindow::initializeIdentity() {
     }
 }
 
+//
+// UI Layout & Tab Builders
+//
+
+//! Builds the main window chrome: identity header card, 3-tab workflow splitter, and live audit log pane.
 void MainWindow::setupUi() {
     setWindowTitle("BlindVault — Hardened Zero-Knowledge RegTech Storage Gateway");
 
@@ -283,6 +327,11 @@ void MainWindow::setupUi() {
     setCentralWidget(centralWidget);
 }
 
+/*!
+ * @brief Constructs Tab 1 (Bank Egress Gateway) for target cloud endpoint configuration,
+ *        CSV batch selection/synthesis, and hardened offload telemetry.
+ * @return Scrollable container widget for the tab.
+ */
 QWidget* MainWindow::createEgressGatewayTab() {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
@@ -399,6 +448,12 @@ QWidget* MainWindow::createEgressGatewayTab() {
     return wrapInScrollArea(tab);
 }
 
+/*!
+ * @brief Constructs Tab 2 (Quorum Auditor & Cloud Proof) with officer public-key import,
+ *        challenge preparation, detached Ed25519 signature inputs, restored records table,
+ *        and raw cloud ciphertext hex viewer.
+ * @return Scrollable container widget for the tab.
+ */
 QWidget* MainWindow::createAuditorTab() {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
@@ -529,6 +584,11 @@ QWidget* MainWindow::createAuditorTab() {
     return wrapInScrollArea(tab);
 }
 
+/*!
+ * @brief Constructs Tab 3 (Cloud Vault & Node Trust) hosting the local mTLS receiver simulator
+ *        controls and the zero-trust pinned SHA-256 peer allowlist table.
+ * @return Scrollable container widget for the tab.
+ */
 QWidget* MainWindow::createCloudAndTrustTab() {
     auto* tab = new QWidget();
     auto* layout = new QVBoxLayout(tab);
@@ -647,16 +707,23 @@ QWidget* MainWindow::createCloudAndTrustTab() {
     return wrapInScrollArea(tab);
 }
 
+//
+// User Action Slots
+//
+
+//! Opens a native file dialog to pick an input banking transaction CSV file.
 void MainWindow::onBrowseFile() {
     QString file = QFileDialog::getOpenFileName(this, "Select Banking Transaction CSV", "", "CSV Files (*.csv);;All Files (*)");
     if (!file.isEmpty()) file_path_input_->setText(file);
 }
 
+//! Opens a native folder dialog to choose the local cloud bucket directory.
 void MainWindow::onBrowseSaveDir() {
     QString dir = QFileDialog::getExistingDirectory(this, "Select Cloud Object Storage Folder");
     if (!dir.isEmpty()) save_dir_input_->setText(dir);
 }
 
+//! Copies the raw 64-hex node fingerprint to the clipboard and briefly flashes button feedback.
 void MainWindow::onCopyFingerprint() const {
     if (!raw_fingerprint_.isEmpty()) {
         QGuiApplication::clipboard()->setText(raw_fingerprint_);
@@ -667,20 +734,27 @@ void MainWindow::onCopyFingerprint() const {
     }
 }
 
+//! Clears the live telemetry and security audit log pane.
 void MainWindow::onClearLog() const {
     log_pane_->clear();
 }
 
+//! Disables the synthesis button and dispatches a 10,000-row batch generation job to `bridge_`.
 void MainWindow::onGenerateSynthetic() {
     gen_synth_btn_->setEnabled(false);
     bridge_->generateSyntheticBatch(10000);
 }
 
+//! Re-enables the synthesis button and populates the CSV input field with @p csvPath.
 void MainWindow::onSyntheticBatchReady(const QString& csvPath) {
     gen_synth_btn_->setEnabled(true);
     file_path_input_->setText(csvPath);
 }
 
+/*!
+ * @brief Validates cloud host, port, and CSV path inputs before dispatching the hardened
+ *        egress pipeline (tokenize, pad, wrap DEK, erasure-shard, and mTLS stream).
+ */
 void MainWindow::onOffloadCsv() {
     const QString host = host_input_->text().trimmed();
     const uint16_t port = port_input_->text().toUShort();
@@ -696,6 +770,7 @@ void MainWindow::onOffloadCsv() {
     bridge_->ingestAndOffloadCsv(host, port, path);
 }
 
+//! Updates the egress telemetry and cryptographic hardening banners with metrics from `bridge_`.
 void MainWindow::onOffloadTelemetryReady(quint64 records, quint64 piiTokenized, quint64 ipsMasked,
                                          quint64 paddedBytes, quint64 shardBytes,
                                          double elapsedMs, double recordsPerSec, const QString& blobName) {
@@ -711,6 +786,11 @@ void MainWindow::onOffloadTelemetryReady(quint64 records, quint64 piiTokenized, 
                                 .arg(shardBytes));
 }
 
+//
+// Ed25519 Quorum Auditor Slots
+//
+
+//! Prompts the user to select an officer Ed25519 `.pub` key and forwards it to `bridge_`.
 void MainWindow::onImportOfficerPubKey() {
     const QString file = QFileDialog::getOpenFileName(
         this, "Select Officer Ed25519 Public Key (*.pub)", "", "Ed25519 Public Keys (*.pub);;All Files (*)");
@@ -719,10 +799,12 @@ void MainWindow::onImportOfficerPubKey() {
     }
 }
 
+//! Displays the result of importing an officer public key in the quorum status label.
 void MainWindow::onOfficerPublicKeyImported(const QString& statusMessage) {
     auditor_token_lbl_->setText(statusMessage);
 }
 
+//! Requests a fresh replay-proof signing challenge for the identifier entered in Tab 2.
 void MainWindow::onPrepareChallenge() {
     const QString query = auditor_query_input_->text().trimmed();
     if (query.isEmpty()) {
@@ -732,6 +814,7 @@ void MainWindow::onPrepareChallenge() {
     bridge_->prepareReleaseChallenge(query);
 }
 
+//! Stores the active challenge nonce/expiry and renders the offline officer CLI commands.
 void MainWindow::onReleaseChallengeReady(const QString& targetToken,
                                          const QString& challengeNonce,
                                          const QString& expiresUtc,
@@ -744,6 +827,7 @@ void MainWindow::onReleaseChallengeReady(const QString& targetToken,
                                 " | Registered Officers: " + registeredOfficersSummary);
 }
 
+//! Collects the two officer approval inputs and submits an asynchronous quorum query to `bridge_`.
 void MainWindow::onAuditorSearch() {
     const QString query = auditor_query_input_->text().trimmed();
     if (query.isEmpty()) {
@@ -759,6 +843,18 @@ void MainWindow::onAuditorSearch() {
                                 active_challenge_nonce_, active_challenge_expires_);
 }
 
+/*!
+ * @brief Renders the outcome of an Ed25519 quorum auditor query.
+ *
+ * Updates the raw cloud ciphertext hex proof unconditionally, warns if quorum authorization
+ * was denied, and otherwise parses the re-hydrated RFC 4180 CSV rows into `auditor_table_`.
+ *
+ * @param authorized    Whether the M-of-N Ed25519 quorum verification passed.
+ * @param found         Whether any archived cloud blob matched the resolved token.
+ * @param statusOrToken Resolved `TOK_...` token on success, or denial reason on failure.
+ * @param restoredCsv   Decrypted, re-hydrated CSV text (header + matching rows).
+ * @param rawCloudHex   Hex dump preview of the encrypted cloud blob for zero-knowledge proof.
+ */
 void MainWindow::onAuditorQueryCompleted(bool authorized, bool found, const QString& statusOrToken,
                                          const QString& restoredCsv, const QString& rawCloudHex) {
     auditor_table_->setRowCount(0);
@@ -777,6 +873,7 @@ void MainWindow::onAuditorQueryCompleted(bool authorized, bool found, const QStr
         return;
     }
 
+    // Skip index 0 (CSV header row) and project columns into the 6-column bank perimeter table
     const QStringList lines = restoredCsv.split('\n', Qt::SkipEmptyParts);
     for (int i = 1; i < lines.size(); ++i) {
         const auto cols = vault_token::parse_csv_row(lines[i].toStdString());
@@ -792,6 +889,11 @@ void MainWindow::onAuditorQueryCompleted(bool authorized, bool found, const QStr
     }
 }
 
+//
+// Cloud Vault Listener & Trust Store Slots
+//
+
+//! Validates the listen port and bucket folder, then starts the local mTLS receiver on `bridge_`.
 void MainWindow::onStartServer() {
     const uint16_t port = server_port_input_->text().toUShort();
     const QString saveDir = save_dir_input_->text().trimmed();
@@ -803,6 +905,7 @@ void MainWindow::onStartServer() {
     bridge_->startServer(port, saveDir);
 }
 
+//! Validates and appends a new pinned peer certificate fingerprint to the on-disk TrustStore.
 void MainWindow::onAddPeer() {
     const QString name = peer_name_input_->text().trimmed();
     const QString fp = peer_fp_input_->text().trimmed();
@@ -819,6 +922,7 @@ void MainWindow::onAddPeer() {
     refreshPeerList();
 }
 
+//! Removes the currently selected peer entry from the on-disk TrustStore and refreshes the table.
 void MainWindow::onRemovePeer() {
     const int row = peer_table_->currentRow();
     if (row < 0) return;
@@ -828,6 +932,7 @@ void MainWindow::onRemovePeer() {
     refreshPeerList();
 }
 
+//! Repopulates `peer_table_` from the persistent TrustStore file.
 void MainWindow::refreshPeerList() const {
     peer_table_->setRowCount(0);
     trust::TrustStore store(getIdentityDirectory() / identity::TRUST_FILE);
@@ -839,10 +944,16 @@ void MainWindow::refreshPeerList() const {
     }
 }
 
+//
+// Transfer & Server Status Callbacks
+//
+
+//! Appends a single log line emitted by `NetworkBridge` to the audit log pane.
 void MainWindow::onLogMessage(const QString& msg) const {
     log_pane_->append(msg);
 }
 
+//! Updates the outbound transfer progress bar and MB readout during mTLS streaming.
 void MainWindow::onTransferProgress(int percentage, quint64 transferred, quint64 total) const {
     progress_bar_->setValue(percentage);
     if (total > 0) {
@@ -855,6 +966,7 @@ void MainWindow::onTransferProgress(int percentage, quint64 transferred, quint64
     }
 }
 
+//! Re-enables the offload button and reports final outbound mTLS transfer success or failure.
 void MainWindow::onTransferCompleted(bool success, const QString& status) const {
     send_btn_->setEnabled(true);
     if (success) {
@@ -865,6 +977,7 @@ void MainWindow::onTransferCompleted(bool success, const QString& status) const 
     }
 }
 
+//! Updates the cloud listener toggle button and status label after a startup attempt.
 void MainWindow::onServerStatus(bool ok, const QString& message) {
     if (ok) {
         server_toggle_btn_->setText("Cloud Vault Active");
@@ -876,6 +989,7 @@ void MainWindow::onServerStatus(bool ok, const QString& message) {
     }
 }
 
+//! Updates the inbound receive progress bar and MB counter while storing an incoming blob.
 void MainWindow::onReceiveProgress(int percentage, quint64 received, quint64 total) {
     recv_progress_bar_->setValue(percentage);
     const double recvMb = static_cast<double>(received) / (1024.0 * 1024.0);
@@ -886,6 +1000,7 @@ void MainWindow::onReceiveProgress(int percentage, quint64 received, quint64 tot
                                     .arg(totalMb, 0, 'f', 2));
 }
 
+//! Reports completion or write failure for an inbound cloud vault blob transfer.
 void MainWindow::onReceiveFinished(bool ok, const QString& message) const {
     if (ok) {
         recv_progress_bar_->setValue(100);

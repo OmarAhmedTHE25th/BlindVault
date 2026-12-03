@@ -1,3 +1,9 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/security/tls_trust.cpp
+    Purpose: Implementation of mTLS peer certificate pinning and Boost.Asio SSL context configuration.
+*/
+
 #include "tls_trust.hpp"
 
 #include <iostream>
@@ -9,15 +15,23 @@
 
 namespace tls_trust {
 
+//
+// Peer Certificate Verification & Pinning
+//
+
+//! Evaluate a peer certificate by chain depth, OpenSSL error status, and trust-store membership.
 PeerVerdict judge_peer(int depth, int openssl_error, const std::string& fingerprint,
                        const trust::TrustStore& store) {
+    // Reject intermediate/CA chains; BlindVault peers use single self-signed leaf certificates only
     if (depth != 0) return PeerVerdict::BadCertificate;
+    // Allow only OK or the expected self-signed leaf error; reject expiry, not-yet-valid, bad signature, etc.
     if (openssl_error != X509_V_OK && openssl_error != X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT) {
         return PeerVerdict::BadCertificate;
     }
     return store.is_trusted(fingerprint) ? PeerVerdict::Trusted : PeerVerdict::UnknownPeer;
 }
 
+//! Construct a Boost.Asio verify callback that pins peer certificates against `store`.
 std::function<bool(bool, boost::asio::ssl::verify_context&)>
 make_verifier(const std::shared_ptr<trust::TrustStore>& store,
               const std::string& log_prefix,
@@ -50,12 +64,17 @@ make_verifier(const std::shared_ptr<trust::TrustStore>& store,
                     return false;
             }
         } catch (...) {
-            // never let an exception escape into OpenSSL; when in doubt, refuse
+            // Never let an exception escape into OpenSSL's C callback machinery; fail closed
         }
         return false;
     };
 }
 
+//
+// Local Identity Loading
+//
+
+//! Load `identity.crt` and `identity.key` into `context`, prompting interactively if the key is encrypted.
 void load_identity(boost::asio::ssl::context& context) {
     context.set_password_callback([](std::size_t /*max_length*/, boost::asio::ssl::context_base::password_purpose /*purpose*/) -> std::string {
         return cli::detail::read_password("Enter passphrase to unlock identity.key: ");
@@ -65,6 +84,7 @@ void load_identity(boost::asio::ssl::context& context) {
     context.use_private_key_file(identity::KEY_FILE, boost::asio::ssl::context::pem);
 }
 
+//! Load explicit PEM certificate and private key files into `context` using the supplied `passphrase`.
 void load_identity(boost::asio::ssl::context& context,
                    const std::filesystem::path& cert_file,
                    const std::filesystem::path& key_file,
@@ -72,22 +92,31 @@ void load_identity(boost::asio::ssl::context& context,
     context.set_password_callback([passphrase](std::size_t, boost::asio::ssl::context_base::password_purpose) {
         return passphrase;
     });
+    // Read into memory buffers via std::filesystem::path so Unicode paths work cleanly across platforms
     const std::string cert_pem = identity::detail::read_file(cert_file);
     const std::string key_pem  = identity::detail::read_file(key_file);
     context.use_certificate_chain(boost::asio::buffer(cert_pem));
     context.use_private_key(boost::asio::buffer(key_pem), boost::asio::ssl::context::pem);
 }
 
+//
+// Server & Client mTLS Context Configuration
+//
+
+//! Configure `context` as an mTLS server using the default local identity files.
 void configure_server(boost::asio::ssl::context& context, const std::shared_ptr<trust::TrustStore>& store) {
+    // Disable legacy SSLv2/SSLv3 and enforce ephemeral DH key generation per handshake
     context.set_options(boost::asio::ssl::context::default_workarounds |
                         boost::asio::ssl::context::no_sslv2 |
                         boost::asio::ssl::context::no_sslv3 |
                         boost::asio::ssl::context::single_dh_use);
     load_identity(context);
+    // Require a client certificate; reject anonymous connections before application data is exchanged
     context.set_verify_mode(boost::asio::ssl::verify_peer | boost::asio::ssl::verify_fail_if_no_peer_cert);
     context.set_verify_callback(make_verifier(store, "[SERVER]", "sender"));
 }
 
+//! Configure `context` as an mTLS server using explicit identity files and passphrase.
 void configure_server(boost::asio::ssl::context& context,
                       const std::shared_ptr<trust::TrustStore>& store,
                       const std::filesystem::path& cert_file,
@@ -102,6 +131,7 @@ void configure_server(boost::asio::ssl::context& context,
     context.set_verify_callback(make_verifier(store, "[SERVER]", "sender"));
 }
 
+//! Configure `context` as an mTLS client using the default local identity files.
 void configure_client(boost::asio::ssl::context& context, const std::shared_ptr<trust::TrustStore>& store) {
     context.set_options(boost::asio::ssl::context::default_workarounds |
                         boost::asio::ssl::context::no_sslv2 |
@@ -111,6 +141,7 @@ void configure_client(boost::asio::ssl::context& context, const std::shared_ptr<
     context.set_verify_callback(make_verifier(store, "[CLIENT]", "receiver"));
 }
 
+//! Configure `context` as an mTLS client using explicit identity files and passphrase.
 void configure_client(boost::asio::ssl::context& context,
                       const std::shared_ptr<trust::TrustStore>& store,
                       const std::filesystem::path& cert_file,

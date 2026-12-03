@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/vault/at_rest_crypto.cpp
+    Purpose: At-rest cryptographic primitives: memory-cleansing containers, atomic 0600 secret
+             file I/O, RFC 3394 key wrapping, BVL2/BVL3 AES-256-GCM AEAD, and 2-of-3 erasure coding.
+*/
+
 #include "at_rest_crypto.hpp"
 
 #include <algorithm>
@@ -33,16 +40,22 @@
 
 namespace vault_crypto {
 
+//
+// Internal AEAD Framing & Endianness Helpers
+//
+
 namespace {
 
-std::atomic<detail::SecureStringWipeObserver> g_secure_string_wipe_observer{nullptr};
+std::atomic<detail::SecureStringWipeObserver> g_secure_string_wipe_observer{nullptr}; //!< Optional test hook notified after `OPENSSL_cleanse`.
 
+//! Invoke the registered test wipe observer if one is installed.
 void notify_secure_string_wipe(const char* buf, std::size_t len) noexcept {
     if (auto* obs = g_secure_string_wipe_observer.load(std::memory_order_acquire)) {
         obs(buf, len);
     }
 }
 
+//! Derive a unique 96-bit per-chunk GCM IV by XORing the big-endian 64-bit chunk index into `base_iv[4..11]`.
 std::array<uint8_t, IV_LEN> derive_chunk_iv(const std::array<uint8_t, IV_LEN>& base_iv, uint64_t idx) {
     std::array<uint8_t, IV_LEN> iv = base_iv;
     for (int j = 0; j < 8; ++j) {
@@ -51,6 +64,7 @@ std::array<uint8_t, IV_LEN> derive_chunk_iv(const std::array<uint8_t, IV_LEN>& b
     return iv;
 }
 
+//! Build BVL3 per-chunk AAD (`blob_name || be64(chunk_idx) || is_final`) to prevent reordering/truncation.
 std::vector<uint8_t> build_chunk_aad(std::string_view blob_name, uint64_t idx, bool is_final) {
     std::vector<uint8_t> aad;
     aad.reserve(blob_name.size() + 9);
@@ -64,6 +78,7 @@ std::vector<uint8_t> build_chunk_aad(std::string_view blob_name, uint64_t idx, b
     return aad;
 }
 
+//! Write a 32-bit unsigned integer in big-endian byte order to `dst[0..3]`.
 void put_u32_be(uint8_t* dst, uint32_t v) {
     dst[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
     dst[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
@@ -71,6 +86,7 @@ void put_u32_be(uint8_t* dst, uint32_t v) {
     dst[3] = static_cast<uint8_t>(v & 0xFF);
 }
 
+//! Read a 32-bit unsigned integer in big-endian byte order from `src[0..3]`.
 uint32_t get_u32_be(const uint8_t* src) {
     return (static_cast<uint32_t>(src[0]) << 24) |
            (static_cast<uint32_t>(src[1]) << 16) |
@@ -80,6 +96,11 @@ uint32_t get_u32_be(const uint8_t* src) {
 
 } // namespace
 
+//
+// Process Hardening, CSPRNG & Hex Encoding
+//
+
+//! Disable core dumps (`RLIMIT_CORE = 0`) on POSIX so secret keys are not written to disk on crash.
 void harden_process_memory() {
 #ifndef _WIN32
     rlimit rl{0, 0};
@@ -87,6 +108,7 @@ void harden_process_memory() {
 #endif
 }
 
+//! Generate a cryptographically random 256-bit `SecretKey` via OpenSSL `RAND_bytes`.
 SecretKey generate_key() {
     SecretKey key;
     if (RAND_bytes(key.data(), SecretKey::size()) != 1) {
@@ -95,6 +117,7 @@ SecretKey generate_key() {
     return key;
 }
 
+//! Encode a byte buffer as a lowercase hexadecimal string.
 std::string bytes_to_hex(const uint8_t* data, std::size_t len) {
     static constexpr char hex[] = "0123456789abcdef";
     std::string out;
@@ -106,6 +129,7 @@ std::string bytes_to_hex(const uint8_t* data, std::size_t len) {
     return out;
 }
 
+//! Decode an even-length hexadecimal string into raw bytes, throwing on invalid characters.
 std::vector<uint8_t> hex_to_bytes(const std::string& hex_str) {
     if (hex_str.size() % 2 != 0) throw std::runtime_error("vault_crypto: odd hex length");
     auto nibble = [](char c) -> uint8_t {
@@ -121,6 +145,11 @@ std::vector<uint8_t> hex_to_bytes(const std::string& hex_str) {
     return out;
 }
 
+//
+// SecureString — Zeroizing Heap String Buffer
+//
+
+//! Allocate an optional zero-initialized heap buffer of `initial_cap` bytes.
 SecureString::SecureString(std::size_t initial_cap) {
     if (initial_cap > 0) {
         buf_ = new char[initial_cap];
@@ -129,10 +158,12 @@ SecureString::SecureString(std::size_t initial_cap) {
     }
 }
 
+//! Cleanse and release the underlying heap buffer on destruction.
 SecureString::~SecureString() {
     wipe_and_release();
 }
 
+//! Move-construct by stealing the buffer pointer and zeroing the moved-from instance.
 SecureString::SecureString(SecureString&& other) noexcept
     : buf_(other.buf_), size_(other.size_), cap_(other.cap_) {
     other.buf_ = nullptr;
@@ -140,6 +171,7 @@ SecureString::SecureString(SecureString&& other) noexcept
     other.cap_ = 0;
 }
 
+//! Move-assign by cleansing the current buffer before taking ownership of `other`.
 SecureString& SecureString::operator=(SecureString&& other) noexcept {
     if (this != &other) {
         wipe_and_release();
@@ -153,6 +185,7 @@ SecureString& SecureString::operator=(SecureString&& other) noexcept {
     return *this;
 }
 
+//! Cleanse the entire allocated capacity with `OPENSSL_cleanse` and free the buffer.
 void SecureString::wipe_and_release() noexcept {
     if (buf_) {
         if (cap_ > 0) {
@@ -166,6 +199,7 @@ void SecureString::wipe_and_release() noexcept {
     cap_ = 0;
 }
 
+//! Cleanse the entire allocated capacity while retaining the allocation for reuse.
 void SecureString::cleanse() noexcept {
     if (buf_ && cap_ > 0) {
         OPENSSL_cleanse(buf_, cap_);
@@ -174,6 +208,7 @@ void SecureString::cleanse() noexcept {
     size_ = 0;
 }
 
+//! Cleanse only the active prefix `[0..size_)` and reset `size_` to 0.
 void SecureString::clear() noexcept {
     if (buf_ && size_ > 0) {
         OPENSSL_cleanse(buf_, size_);
@@ -181,6 +216,7 @@ void SecureString::clear() noexcept {
     size_ = 0;
 }
 
+//! Grow capacity to `new_cap`, copying active bytes and cleansing the old buffer before freeing it.
 void SecureString::reserve(std::size_t new_cap) {
     if (new_cap <= cap_) return;
     char* new_buf = new char[new_cap];
@@ -189,6 +225,7 @@ void SecureString::reserve(std::size_t new_cap) {
         if (size_ > 0) {
             std::memcpy(new_buf, buf_, size_);
         }
+        // Wipe the previous allocation before delete[] so reallocated secrets do not linger on the heap.
         OPENSSL_cleanse(buf_, cap_);
         notify_secure_string_wipe(buf_, cap_);
         delete[] buf_;
@@ -197,6 +234,7 @@ void SecureString::reserve(std::size_t new_cap) {
     cap_ = new_cap;
 }
 
+//! Append `len` bytes from `data`, growing geometrically when capacity is exceeded.
 void SecureString::append(const char* data, std::size_t len) {
     if (len == 0) return;
     const std::size_t needed = size_ + len;
@@ -209,51 +247,65 @@ void SecureString::append(const char* data, std::size_t len) {
     size_ += len;
 }
 
+//! Append a `std::string_view` to the secure buffer.
 void SecureString::append(std::string_view sv) {
     append(sv.data(), sv.size());
 }
 
+//! Append a single character to the secure buffer.
 void SecureString::push_back(char c) {
     append(&c, 1);
 }
 
 namespace detail {
 
+//! Install or clear a test observer invoked whenever `SecureString` cleanses a buffer.
 void set_secure_string_wipe_observer_for_test(SecureStringWipeObserver obs) noexcept {
     g_secure_string_wipe_observer.store(obs, std::memory_order_release);
 }
 
 } // namespace detail
 
+//
+// Atomic 0600 Secret File I/O (POSIX & Win32)
+//
+
 #ifndef _WIN32
 namespace detail {
 
 namespace {
 
+//! Default POSIX `open(2)` syscall wrapper.
 int default_open_wrapper(const char* path, int flags, unsigned int mode) {
     return ::open(path, flags, static_cast<mode_t>(mode));
 }
 
+//! Default POSIX `write(2)` syscall wrapper.
 ssize_t default_write_wrapper(int fd, const void* buf, std::size_t count) {
     return ::write(fd, buf, count);
 }
 
+//! Default POSIX `fsync(2)` syscall wrapper.
 int default_fsync_wrapper(int fd) {
     return ::fsync(fd);
 }
 
+//! Default POSIX `close(2)` syscall wrapper.
 int default_close_wrapper(int fd) {
     return ::close(fd);
 }
 
+//! Default POSIX `rename(2)` syscall wrapper.
 int default_rename_wrapper(const char* oldpath, const char* newpath) {
     return ::rename(oldpath, newpath);
 }
 
+//! Default POSIX `unlink(2)` syscall wrapper.
 int default_unlink_wrapper(const char* path) {
     return ::unlink(path);
 }
 
+//! Generate a random hidden sibling temporary path `.filename.tmp.<16-hex>` in the target's directory.
 std::string make_temp_secret_path(const std::filesystem::path& target_path) {
     std::array<uint8_t, 8> rnd{};
     if (RAND_bytes(rnd.data(), static_cast<int>(rnd.size())) != 1) {
@@ -266,11 +318,21 @@ std::string make_temp_secret_path(const std::filesystem::path& target_path) {
     return (dir / name).string();
 }
 
+//! Format a diagnostic message including the operation prefix, failing syscall step, path, and `errno`.
 std::string format_errno_msg(const char* prefix, const char* step, const std::string& path_str, int err_num) {
     return std::string("vault_crypto: ") + prefix + " " + step + " failed for '" +
            path_str + "' (errno=" + std::to_string(err_num) + ": " + std::strerror(err_num) + ")";
 }
 
+/*!
+ * @brief Atomically stream secret data to disk on POSIX with 0600 permissions and full fsync durability.
+ * @param path      Final target file path.
+ * @param op_prefix Operation label used in error messages.
+ * @param producer  Callback receiving a `write_chunk` sink to emit plaintext/ciphertext bytes.
+ * @param ops       Injectable POSIX syscall table (enables fault-injection unit tests).
+ * @throws std::invalid_argument if any function pointer in `ops` is null.
+ * @throws std::runtime_error on `open`, `write`, `fsync`, `close`, `rename`, or parent-dir `fsync` failure.
+ */
 void write_secret_file_0600_stream_posix(
     const std::filesystem::path& path,
     const char* op_prefix,
@@ -427,6 +489,7 @@ void write_secret_file_0600_stream_posix(
 
 } // namespace
 
+//! Return the default POSIX syscall table backed by standard libc/POSIX functions.
 PosixFileOps default_posix_file_ops() noexcept {
     return PosixFileOps{
         &default_open_wrapper,
@@ -438,6 +501,7 @@ PosixFileOps default_posix_file_ops() noexcept {
     };
 }
 
+//! Atomically write `content` to `path` with 0600 permissions using the provided POSIX syscall table.
 void write_secret_file_0600_posix(const std::filesystem::path& path,
                                   std::string_view content,
                                   const PosixFileOps& ops) {
@@ -452,6 +516,7 @@ void write_secret_file_0600_posix(const std::filesystem::path& path,
         ops);
 }
 
+//! Stream-decrypt a BVL2/BVL3 container directly into an atomic 0600 POSIX file.
 void decrypt_stream_to_file_atomic_posix(std::istream& in, std::size_t total_len,
                                          const SecretKey& dek, std::string_view blob_name,
                                          const std::filesystem::path& output_path,
@@ -471,20 +536,30 @@ void decrypt_stream_to_file_atomic_posix(std::istream& in, std::size_t total_len
 #ifdef _WIN32
 namespace {
 
+/*!
+ * @brief Atomically stream secret data to disk on Windows with a protected owner+SYSTEM DACL.
+ * @param path      Final destination file path.
+ * @param op_prefix Operation label included in Win32 error messages.
+ * @param producer  Callback emitting plaintext/ciphertext chunks into `write_chunk`.
+ * @throws std::runtime_error on token/ACL setup, exclusive `CreateFileW`, `WriteFile`,
+ *         `FlushFileBuffers`, `CloseHandle`, or `MoveFileExW` failure.
+ */
 void write_secret_file_0600_stream_win32(
     const std::filesystem::path& path,
     const char* op_prefix,
     const std::function<void(const std::function<void(std::string_view)>&)>& producer) {
+    //! RAII closer for Win32 kernel `HANDLE`s.
     struct HandleCloser {
-        HANDLE h = INVALID_HANDLE_VALUE;
+        HANDLE h = INVALID_HANDLE_VALUE; //!< Managed Win32 handle.
         ~HandleCloser() {
             if (h != INVALID_HANDLE_VALUE && h != nullptr) {
                 CloseHandle(h);
             }
         }
     };
+    //! RAII guard freeing `LocalAlloc`-allocated Win32 ACL buffers.
     struct LocalMemGuard {
-        HLOCAL ptr = nullptr;
+        HLOCAL ptr = nullptr; //!< Managed local memory pointer.
         ~LocalMemGuard() {
             if (ptr) LocalFree(ptr);
         }
@@ -527,6 +602,7 @@ void write_secret_file_0600_stream_win32(
             " CreateWellKnownSid(WinLocalSystemSid) failed (win32=" + std::to_string(err) + ")");
     }
 
+    // Build an explicit DACL granting read/write only to the current user SID and LocalSystem.
     std::array<EXPLICIT_ACCESS_W, 2> ea{};
     ea[0].grfAccessPermissions = GENERIC_READ | GENERIC_WRITE;
     ea[0].grfAccessMode = SET_ACCESS;
@@ -564,6 +640,7 @@ void write_secret_file_0600_stream_win32(
             std::string("vault_crypto: ") + op_prefix +
             " SetSecurityDescriptorDacl failed (win32=" + std::to_string(err) + ")");
     }
+    // Mark SE_DACL_PROTECTED so parent directory ACE inheritance cannot broaden file access.
     if (!SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) {
         const DWORD err = GetLastError();
         throw std::runtime_error(
@@ -669,6 +746,7 @@ void write_secret_file_0600_stream_win32(
             "' (win32=" + std::to_string(close_err) + ")");
     }
 
+    // Atomically replace target with write-through so the new directory entry hits disk.
     if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD move_err = GetLastError();
         DeleteFileW(tmp.c_str());
@@ -682,6 +760,7 @@ void write_secret_file_0600_stream_win32(
 } // namespace
 #endif
 
+//! Atomically persist `content` to `path` with owner-only permissions (0600 on POSIX, protected DACL on Win32).
 void write_secret_file_0600(const std::filesystem::path& path, std::string_view content) {
 #ifndef _WIN32
     detail::write_secret_file_0600_posix(path, content, detail::default_posix_file_ops());
@@ -697,6 +776,11 @@ void write_secret_file_0600(const std::filesystem::path& path, std::string_view 
 #endif
 }
 
+//
+// HMAC-SHA256, Subkey Derivation & RFC 3394 Key Wrapping
+//
+
+//! Compute HMAC-SHA256 over `message` and return the 64-character lowercase hex digest.
 std::string hmac_sha256_hex(const uint8_t* key, std::size_t key_len, std::string_view message) {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
@@ -709,6 +793,7 @@ std::string hmac_sha256_hex(const uint8_t* key, std::size_t key_len, std::string
     return bytes_to_hex(digest, len);
 }
 
+//! Derive a domain-separated 256-bit subkey via `HMAC-SHA256(master_key, context_label)`.
 SecretKey derive_subkey(const SecretKey& master_key, std::string_view context_label) {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int len = 0;
@@ -724,6 +809,7 @@ SecretKey derive_subkey(const SecretKey& master_key, std::string_view context_la
     return subkey;
 }
 
+//! Compare two hex-encoded digests in constant time using `CRYPTO_memcmp`.
 bool constant_time_hex_equal(const std::string& hex_a, const std::string& hex_b) {
     if (hex_a.size() != hex_b.size() || hex_a.empty()) return false;
     try {
@@ -736,6 +822,13 @@ bool constant_time_hex_equal(const std::string& hex_a, const std::string& hex_b)
     }
 }
 
+/*!
+ * @brief Wrap a 256-bit DEK under `master_kek` using AES-256 Key Wrap (RFC 3394).
+ * @param dek        Data-encryption key to wrap.
+ * @param master_kek 256-bit key-encryption key.
+ * @return 80-character lowercase hex string encoding the 40-byte wrapped DEK.
+ * @throws std::runtime_error on OpenSSL cipher context or wrapping failure.
+ */
 std::string wrap_dek_hex(const SecretKey& dek, const SecretKey& master_kek) {
     using CipherCtx = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
     CipherCtx ctx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
@@ -758,6 +851,13 @@ std::string wrap_dek_hex(const SecretKey& dek, const SecretKey& master_kek) {
     return bytes_to_hex(wrapped.data(), wrapped.size());
 }
 
+/*!
+ * @brief Unwrap a hex-encoded RFC 3394 DEK under `master_kek` with built-in integrity check.
+ * @param wrapped_hex 80-character hex string representing the 40-byte wrapped key.
+ * @param master_kek  256-bit key-encryption key.
+ * @return Unwrapped 256-bit `SecretKey`.
+ * @throws std::runtime_error if the length is invalid or the RFC 3394 ICV check fails.
+ */
 SecretKey unwrap_dek_hex(const std::string& wrapped_hex, const SecretKey& master_kek) {
     const auto wrapped = hex_to_bytes(wrapped_hex);
     if (wrapped.size() != WRAPPED_KEY_LEN) {
@@ -785,6 +885,18 @@ SecretKey unwrap_dek_hex(const std::string& wrapped_hex, const SecretKey& master
     return dek;
 }
 
+//
+// Traffic-Analysis Padding & BVL2 Single-Shot AEAD
+//
+
+/*!
+ * @brief Pad `plaintext` to a multiple of `align` bytes with an 8-byte big-endian length prefix.
+ * @param plaintext Raw plaintext pointer.
+ * @param len       Plaintext length in bytes.
+ * @param align     Target bucket alignment (default 64 KiB) to obscure payload size.
+ * @return Zeroizing `SecretBuffer` filled with `[be64(len) || plaintext || CSPRNG padding]`.
+ * @throws std::runtime_error if `RAND_bytes` fails while generating random padding.
+ */
 SecretBuffer pad_to_bucket(const uint8_t* plaintext, std::size_t len, std::size_t align) {
     const std::size_t raw_total = 8 + len;
     const std::size_t rem = raw_total % align;
@@ -806,6 +918,7 @@ SecretBuffer pad_to_bucket(const uint8_t* plaintext, std::size_t len, std::size_
     return buf;
 }
 
+//! Strip random bucket padding using the 8-byte big-endian length prefix, validating bounds.
 SecretBuffer unpad_from_bucket(const SecretBuffer& padded) {
     const auto& v = padded.vec();
     if (v.size() < 8) throw std::runtime_error("vault_crypto: padded payload too short");
@@ -823,6 +936,16 @@ SecretBuffer unpad_from_bucket(const SecretBuffer& padded) {
     return out;
 }
 
+/*!
+ * @brief Encrypt a buffer into a `BVL2` AES-256-GCM envelope with optional 64 KiB bucket padding.
+ * @param plaintext     Raw plaintext pointer.
+ * @param plaintext_len Plaintext byte length.
+ * @param dek           256-bit data-encryption key.
+ * @param pad_traffic   If true, pad plaintext to a 64 KiB bucket prior to encryption.
+ * @param aad           Optional additional authenticated data bound into the GCM tag.
+ * @return Wire envelope: `MAGIC ("BVL2") || IV (12 B) || GCM Tag (16 B) || Ciphertext`.
+ * @throws std::runtime_error on CSPRNG or OpenSSL AES-256-GCM failure.
+ */
 std::vector<uint8_t> encrypt_envelope(const uint8_t* plaintext, std::size_t plaintext_len,
                                       const SecretKey& dek, bool pad_traffic,
                                       std::string_view aad) {
@@ -883,12 +1006,23 @@ std::vector<uint8_t> encrypt_envelope(const uint8_t* plaintext, std::size_t plai
     return out;
 }
 
+//! Convenience overload of `encrypt_envelope` accepting a `std::string` plaintext.
 std::vector<uint8_t> encrypt_envelope(const std::string& plaintext, const SecretKey& dek,
                                       bool pad_traffic, std::string_view aad) {
     return encrypt_envelope(reinterpret_cast<const uint8_t*>(plaintext.data()),
                             plaintext.size(), dek, pad_traffic, aad);
 }
 
+/*!
+ * @brief Authenticate and decrypt a `BVL2` AES-256-GCM envelope into a zeroizing `SecretBuffer`.
+ * @param envelope      Pointer to the raw `BVL2` envelope bytes.
+ * @param envelope_len  Total envelope length in bytes.
+ * @param dek           256-bit data-encryption key.
+ * @param unpad_traffic If true, strip 64 KiB bucket padding after GCM authentication succeeds.
+ * @param aad           Optional AAD that must match the value supplied during encryption.
+ * @return Authenticated plaintext in a `SecretBuffer`.
+ * @throws std::runtime_error if the header is invalid or GCM tag verification fails.
+ */
 SecretBuffer decrypt_envelope(const uint8_t* envelope, std::size_t envelope_len,
                               const SecretKey& dek, bool unpad_traffic,
                               std::string_view aad) {
@@ -945,8 +1079,17 @@ SecretBuffer decrypt_envelope(const uint8_t* envelope, std::size_t envelope_len,
     return decrypted;
 }
 
-// ---------------- BVL3 Streaming Chunked AEAD ----------------
+//
+// BVL3 Streaming Chunked AEAD
+//
 
+/*!
+ * @brief Initialize a BVL3 streaming encryptor and write the 32-byte container header.
+ * @param out       Destination binary output stream.
+ * @param dek       256-bit data-encryption key (copied into a cleansing member).
+ * @param blob_name Blob identifier bound into every frame's AAD.
+ * @throws std::runtime_error if base IV generation or header write fails.
+ */
 Bvl3StreamEncryptor::Bvl3StreamEncryptor(std::ostream& out, const SecretKey& dek, std::string_view blob_name)
     : out_(out), blob_name_(blob_name), frame_buf_(BVL3_FRAME_BYTES) {
     std::memcpy(dek_.data(), dek.data(), KEY_LEN);
@@ -965,12 +1108,14 @@ Bvl3StreamEncryptor::Bvl3StreamEncryptor(std::ostream& out, const SecretKey& dek
     total_written_ += hdr.size();
 }
 
+//! Cleanse the DEK, pending plaintext chunk, and base IV on destruction.
 Bvl3StreamEncryptor::~Bvl3StreamEncryptor() {
     dek_.cleanse();
     pending_.cleanse();
     OPENSSL_cleanse(base_iv_.data(), base_iv_.size());
 }
 
+//! Buffer incoming plaintext bytes, emitting full non-final 64 KiB frames only when more data arrives.
 void Bvl3StreamEncryptor::write(const uint8_t* data, std::size_t len) {
     if (finalized_) throw std::runtime_error("vault_crypto: Bvl3StreamEncryptor already finalized");
     if (len == 0) return;
@@ -991,6 +1136,7 @@ void Bvl3StreamEncryptor::write(const uint8_t* data, std::size_t len) {
     }
 }
 
+//! Emit the authenticated final BVL3 frame (tagged `is_final=true`), cleanse pending state, and flush.
 std::size_t Bvl3StreamEncryptor::finalize() {
     if (finalized_) return total_written_;
     finalized_ = true;
@@ -1004,6 +1150,12 @@ std::size_t Bvl3StreamEncryptor::finalize() {
     return total_written_;
 }
 
+/*!
+ * @brief Pad, encrypt, authenticate, and write one fixed-size 64 KiB BVL3 frame.
+ * @param chunk_data Plaintext bytes for this frame (`chunk_len <= BVL3_MAX_CHUNK_PLAIN`).
+ * @param chunk_len  Valid plaintext byte count encoded in the frame's 4-byte big-endian prefix.
+ * @param is_final   Terminal-frame bit bound into GCM AAD to prevent silent truncation attacks.
+ */
 void Bvl3StreamEncryptor::flush_frame(const uint8_t* chunk_data, std::size_t chunk_len, bool is_final) {
     if (chunk_len > BVL3_MAX_CHUNK_PLAIN) {
         throw std::runtime_error("vault_crypto: BVL3 chunk exceeds max plaintext size");
@@ -1063,13 +1215,16 @@ void Bvl3StreamEncryptor::flush_frame(const uint8_t* chunk_data, std::size_t chu
     total_written_ += frame_buf_.size();
 }
 
+//! Construct a `std::streambuf` adapter forwarding `std::ostream` writes into `Bvl3StreamEncryptor`.
 Bvl3EncryptingStreamBuf::Bvl3EncryptingStreamBuf(std::ostream& out, const SecretKey& dek, std::string_view blob_name)
     : encryptor_(out, dek, blob_name) {}
 
+//! Finalize the underlying `Bvl3StreamEncryptor` and return total encrypted container bytes written.
 std::size_t Bvl3EncryptingStreamBuf::finalize() {
     return encryptor_.finalize();
 }
 
+//! Forward single-character stream writes to `Bvl3StreamEncryptor::write`.
 Bvl3EncryptingStreamBuf::int_type Bvl3EncryptingStreamBuf::overflow(int_type ch) {
     if (traits_type::eq_int_type(ch, traits_type::eof())) {
         return traits_type::not_eof(ch);
@@ -1079,6 +1234,7 @@ Bvl3EncryptingStreamBuf::int_type Bvl3EncryptingStreamBuf::overflow(int_type ch)
     return ch;
 }
 
+//! Forward bulk stream writes directly to `Bvl3StreamEncryptor::write`.
 std::streamsize Bvl3EncryptingStreamBuf::xsputn(const char* s, std::streamsize count) {
     if (count > 0) {
         encryptor_.write(reinterpret_cast<const uint8_t*>(s), static_cast<std::size_t>(count));
@@ -1086,6 +1242,7 @@ std::streamsize Bvl3EncryptingStreamBuf::xsputn(const char* s, std::streamsize c
     return count;
 }
 
+//! Stream-encrypt `in` to `out` in `BVL3` 64 KiB authenticated frames and return total bytes written.
 std::size_t encrypt_stream_bvl3(std::istream& in, std::ostream& out,
                                 const SecretKey& dek, std::string_view blob_name) {
     Bvl3StreamEncryptor enc(out, dek, blob_name);
@@ -1101,6 +1258,15 @@ std::size_t encrypt_stream_bvl3(std::istream& in, std::ostream& out,
     return enc.finalize();
 }
 
+/*!
+ * @brief Stream-decrypt and authenticate every 64 KiB frame of a `BVL3` container.
+ * @param in        Input stream positioned at the BVL3 header.
+ * @param total_len Exact container byte length (must be `32 + N * 65536` with `N >= 1`).
+ * @param dek       256-bit data-encryption key.
+ * @param blob_name Blob identifier verified against each frame's GCM AAD.
+ * @param on_chunk  Callback invoked with each authenticated plaintext chunk (cleansed immediately after).
+ * @throws std::runtime_error on framing alignment, header, GCM auth, or chunk-length errors.
+ */
 void decrypt_stream_bvl3(std::istream& in, std::size_t total_len,
                          const SecretKey& dek, std::string_view blob_name,
                          const std::function<void(std::string_view)>& on_chunk) {
@@ -1184,6 +1350,7 @@ void decrypt_stream_bvl3(std::istream& in, std::size_t total_len,
     OPENSSL_cleanse(base_iv.data(), base_iv.size());
 }
 
+//! Auto-detect `BVL3` vs legacy `BVL2` magic bytes and stream-decrypt into `on_chunk`.
 void decrypt_stream_auto(std::istream& in, std::size_t total_len,
                          const SecretKey& dek, std::string_view blob_name,
                          const std::function<void(std::string_view)>& on_chunk) {
@@ -1221,6 +1388,7 @@ void decrypt_stream_auto(std::istream& in, std::size_t total_len,
     throw std::runtime_error("vault_crypto: unrecognized envelope magic (expected BVL3 or BVL2)");
 }
 
+//! Stream-decrypt a `BVL2`/`BVL3` container atomically into a 0600 file (cleaning up on auth failure).
 void decrypt_stream_to_file_atomic(std::istream& in, std::size_t total_len,
                                    const SecretKey& dek, std::string_view blob_name,
                                    const std::filesystem::path& output_path) {
@@ -1237,6 +1405,15 @@ void decrypt_stream_to_file_atomic(std::istream& in, std::size_t total_len,
 #endif
 }
 
+//
+// 2-of-3 XOR Erasure Coding & Raw File Helpers
+//
+
+/*!
+ * @brief Split an encrypted blob into two equal data halves plus a third XOR parity shard.
+ * @param blob Encrypted ciphertext bytes.
+ * @return Array `{shard0, shard1, shard2}` where `shard2[i] = shard0[i] ^ shard1[i]`.
+ */
 std::array<std::vector<uint8_t>, 3> erasure_split_2of3(const std::vector<uint8_t>& blob) {
     const std::size_t half = (blob.size() + 1) / 2;
     std::array<std::vector<uint8_t>, 3> shards;
@@ -1255,6 +1432,15 @@ std::array<std::vector<uint8_t>, 3> erasure_split_2of3(const std::vector<uint8_t
     return shards;
 }
 
+/*!
+ * @brief Reconstruct the original encrypted blob from any 2 of the 3 erasure shards.
+ * @param s0            First data half (empty if unavailable).
+ * @param s1            Second data half (empty if unavailable).
+ * @param s2            XOR parity shard (empty if unavailable).
+ * @param original_size Exact original byte length before half-padding.
+ * @return Reconstructed ciphertext buffer of length `original_size`.
+ * @throws std::runtime_error if fewer than 2 shards are provided or shard sizes mismatch.
+ */
 std::vector<uint8_t> erasure_reconstruct_2of3(const std::vector<uint8_t>& s0,
                                               const std::vector<uint8_t>& s1,
                                               const std::vector<uint8_t>& s2,
@@ -1292,6 +1478,7 @@ std::vector<uint8_t> erasure_reconstruct_2of3(const std::vector<uint8_t>& s0,
     return out;
 }
 
+//! Write a raw byte vector to a binary file, truncating any existing contents.
 void write_bytes_to_file(const std::string& path, const std::vector<uint8_t>& data) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("vault_crypto: cannot open output file " + path);
@@ -1301,6 +1488,7 @@ void write_bytes_to_file(const std::string& path, const std::vector<uint8_t>& da
     if (!out) throw std::runtime_error("vault_crypto: write failed for " + path);
 }
 
+//! Read an entire binary file into a `std::vector<uint8_t>`.
 std::vector<uint8_t> read_bytes_from_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("vault_crypto: cannot open input file " + path);
