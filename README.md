@@ -382,6 +382,7 @@ scripts/                    End-to-end TLS test harness and certificate helpers
 * **Deployment Guide:** [DEPLOYMENT.md](DEPLOYMENT.md)
 * **Testing & Verification:** [TESTING.md](TESTING.md)
 * **Project & Security Scope:** [SCOPE.md](SCOPE.md)
+* **Security & Engineering Roadmap:** [ROADMAP.md](ROADMAP.md)
 * **Security Policy & Private Vulnerability Reporting:** [SECURITY.md](SECURITY.md)
 * **Support:** [SUPPORT.md](SUPPORT.md)
 * **Contributing Guidelines:** [CONTRIBUTING.md](CONTRIBUTING.md)
