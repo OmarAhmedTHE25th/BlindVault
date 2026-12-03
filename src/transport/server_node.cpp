@@ -1,3 +1,9 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/transport/server_node.cpp
+    Purpose: Implementation of the asynchronous mTLS 1.3 server listener and handshake dispatcher.
+*/
+
 #include "server_node.hpp"
 
 #include <iostream>
@@ -7,6 +13,10 @@
 
 namespace net = boost::asio;
 namespace fs = std::filesystem;
+
+//
+// Lifecycle & Listener Control
+//
 
 ServerNode::ServerNode(net::io_context& io_ctx,
                        net::ssl::context& ssl_ctx,
@@ -32,14 +42,20 @@ void ServerNode::start() {
     accept_next();
 }
 
+//
+// Accept Loop & mTLS Handshake Dispatch
+//
+
 void ServerNode::accept_next() {
     auto socket = std::make_shared<SSLStream>(io_ctx_, ssl_ctx_);
     acceptor_.async_accept(socket->lowest_layer(),
         [self = shared_from_this(), socket](const boost::system::error_code& ec) {
+            // Stop re-arming when the acceptor is intentionally closed during shutdown
             if (ec == net::error::operation_aborted) return;
             if (ec) {
                 std::cerr << "[SERVER ERROR] Accept failed: " << ec.message() << '\n';
             } else if (self->active_connections_->load() >= MAX_CONNECTIONS) {
+                // Shed excess peers before allocating TLS handshake state
                 std::cerr << "[SERVER] Too many connections (" << MAX_CONNECTIONS
                           << "), dropping a new peer\n";
             } else {
@@ -50,8 +66,10 @@ void ServerNode::accept_next() {
 }
 
 void ServerNode::handshake(const std::shared_ptr<SSLStream>& socket) {
+    // Hold a ConnectionSlot across both the handshake and the subsequent ServerSession
     auto slot = std::make_shared<ConnectionSlot>(active_connections_);
 
+    // Guard against slowloris / stalled TLS handshakes by closing the socket after HANDSHAKE_TIMEOUT
     auto timer = std::make_shared<net::steady_timer>(io_ctx_);
     timer->expires_after(HANDSHAKE_TIMEOUT);
     timer->async_wait([socket](const boost::system::error_code& ec) {
@@ -71,6 +89,7 @@ void ServerNode::handshake(const std::shared_ptr<SSLStream>& socket) {
                 return;
             }
 
+            // Log the verified peer's fingerprint and optional friendly alias from TrustStore
             X509* cert = SSL_get_peer_certificate(socket->native_handle());
             if (cert) {
                 try {
@@ -87,6 +106,7 @@ void ServerNode::handshake(const std::shared_ptr<SSLStream>& socket) {
             }
 
             std::cout << "[SERVER] TLS handshake OK. Channel is secure.\n";
+            // Hand ownership of the connection slot and shared DiskBudget to the new ServerSession
             std::make_shared<ServerSession>(socket, self->save_dir_, slot, self->disk_budget_, self->events_)->start();
         });
 }

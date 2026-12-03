@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: include/vault/cli_benchmark.hpp
+    Purpose: Standalone end-to-end CLI pipeline benchmark exercising egress
+             tokenization, BVL3 encryption, 2-of-3 quorum audit, and hash-chain verification.
+*/
+
 #pragma once
 
 #include <chrono>
@@ -14,6 +21,19 @@
 
 namespace cli_bench {
 
+// ----------------------------------------------------------------------------
+// Standalone Pipeline Benchmark Entrypoint
+// ----------------------------------------------------------------------------
+
+/*!
+    @brief Runs a self-contained end-to-end BlindVault pipeline benchmark in a temp directory.
+    @param rows Number of synthetic CBE transaction rows to generate and process.
+    @return Process exit status (`0` on success).
+    @throws std::runtime_error If the 2-of-3 quorum auditor verification fails.
+    @note Provisions ephemeral Ed25519 officer keypairs, runs full streaming egress offload,
+          executes a 2-of-3 quorum auditor lookup + re-hydration, verifies the HMAC audit chain,
+          and cleans up all temporary files on scope exit.
+*/
 inline int run(std::size_t rows = 10000) {
     namespace fs = std::filesystem;
     using Clock = std::chrono::steady_clock;
@@ -23,8 +43,9 @@ inline int run(std::size_t rows = 10000) {
                               ("blindvault_cli_bench_" + std::to_string(rd()));
     fs::create_directories(work_dir);
 
+    //! RAII guard ensuring temporary benchmark state is removed on exit
     struct Cleanup {
-        fs::path dir;
+        fs::path dir; //!< Temporary workspace directory to remove
         ~Cleanup() {
             std::error_code ec;
             fs::remove_all(dir, ec);

@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/vault/vault_gateway.cpp
+    Purpose: Core RegTech gateway orchestrating streaming PII sanitization, BVL3 encryption,
+             2-of-3 erasure sharding, quorum-gated auditor queries, and journaled KEK rotation.
+*/
+
 #include "vault_gateway.hpp"
 
 #include <algorithm>
@@ -17,16 +24,23 @@
 
 namespace vault_gateway {
 
+//
+// Internal Stream, Cleansing & Recovery Helpers
+//
+
 namespace {
 
+//! Zero-copy seekable `std::streambuf` over an in-memory byte buffer (used for recovered shard blobs).
 class MemoryReadStreamBuf final : public std::streambuf {
 public:
+    //! Bind the get area directly to `[data, data + size)`.
     MemoryReadStreamBuf(const uint8_t* data, std::size_t size) {
         auto* p = const_cast<char*>(reinterpret_cast<const char*>(data));
         setg(p, p, p + size);
     }
 
 protected:
+    //! Support relative/absolute input seeking so `decrypt_stream_auto` can peek magic bytes.
     pos_type seekoff(off_type off, std::ios_base::seekdir way,
                      std::ios_base::openmode which) override {
         if ((which & std::ios_base::in) == 0) return pos_type(off_type(-1));
@@ -39,23 +53,27 @@ protected:
         return pos_type(next - eback());
     }
 
+    //! Seek to an absolute input offset.
     pos_type seekpos(pos_type sp, std::ios_base::openmode which) override {
         return seekoff(off_type(sp), std::ios_base::beg, which);
     }
 };
 
+//! RAII guard that zeroes a `std::string` buffer via `OPENSSL_cleanse` on scope exit.
 struct CleanseGuard {
-    std::string& s;
+    std::string& s; //!< Reference to the sensitive string to wipe.
     ~CleanseGuard() {
         if (!s.empty()) OPENSSL_cleanse(s.data(), s.size());
     }
 };
 
+//! RAII guard that cleanses a `SecretKey` on scope exit.
 struct KeyCleanseGuard {
-    vault_crypto::SecretKey& k;
+    vault_crypto::SecretKey& k; //!< Reference to the key material to wipe.
     ~KeyCleanseGuard() { k.cleanse(); }
 };
 
+//! Replay any interrupted KEK rotation rollback journal BEFORE initializing the KMS provider.
 std::shared_ptr<vault_kms::KeyManagementProvider> init_kms_after_recovery(
     const std::filesystem::path& state_dir,
     std::shared_ptr<vault_kms::KeyManagementProvider> kms) {
@@ -63,6 +81,7 @@ std::shared_ptr<vault_kms::KeyManagementProvider> init_kms_after_recovery(
     return kms ? std::move(kms) : vault_kms::create_default_kms(state_dir);
 }
 
+//! Select the erasure shard backend: caller-supplied, S3 multi-bucket from env, or local directory.
 std::shared_ptr<ErasureShardBackend> init_default_shard_backend(
     const std::filesystem::path& state_dir,
     std::shared_ptr<ErasureShardBackend> backend) {
@@ -71,6 +90,7 @@ std::shared_ptr<ErasureShardBackend> init_default_shard_backend(
     return std::make_shared<LocalErasureShardBackend>(state_dir / "erasure_shards");
 }
 
+//! Copy a secret state file if present and enforce owner-only 0600 permissions on the destination.
 void copy_file_0600_if_exists(const std::filesystem::path& src, const std::filesystem::path& dst) {
     if (!std::filesystem::exists(src)) return;
     if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path());
@@ -82,6 +102,7 @@ void copy_file_0600_if_exists(const std::filesystem::path& src, const std::files
         std::filesystem::perm_options::replace, ec);
 }
 
+//! Copy all regular files from `src_dir` into `dst_dir`, overwriting existing entries.
 void copy_dir_contents_overwrite(const std::filesystem::path& src_dir, const std::filesystem::path& dst_dir) {
     if (!std::filesystem::exists(src_dir)) return;
     std::filesystem::create_directories(dst_dir);
@@ -94,6 +115,7 @@ void copy_dir_contents_overwrite(const std::filesystem::path& src_dir, const std
     }
 }
 
+//! Strip trailing CR, LF, and space characters from a rotation journal line.
 std::string trim_line(std::string s) {
     while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
     return s;
@@ -101,11 +123,17 @@ std::string trim_line(std::string s) {
 
 } // namespace
 
+//
+// LocalErasureShardBackend
+//
+
+//! Initialize a local filesystem shard store, creating `shard_dir` if needed.
 LocalErasureShardBackend::LocalErasureShardBackend(std::filesystem::path shard_dir)
     : shard_dir_(std::move(shard_dir)) {
     std::filesystem::create_directories(shard_dir_);
 }
 
+//! Write a single erasure shard to `<shard_dir>/<blob_name>.shard<index>`.
 void LocalErasureShardBackend::write_shard(const std::filesystem::path& blob_name,
                                            std::size_t shard_index,
                                            const std::vector<uint8_t>& shard) {
@@ -114,6 +142,7 @@ void LocalErasureShardBackend::write_shard(const std::filesystem::path& blob_nam
         shard);
 }
 
+//! Read a local erasure shard if present, returning `std::nullopt` on missing or unreadable files.
 std::optional<std::vector<uint8_t>> LocalErasureShardBackend::read_shard(
     const std::filesystem::path& blob_name,
     std::size_t shard_index) {
@@ -129,6 +158,16 @@ std::optional<std::vector<uint8_t>> LocalErasureShardBackend::read_shard(
     }
 }
 
+//
+// GatewayEngine — Lifecycle, Recovery & Ingestion
+//
+
+/*!
+ * @brief Roll back an interrupted KEK rotation if `rotation.journal` is not `COMMITTED`.
+ * @param state_dir Vault state directory containing `rotation.journal` and `.rotation_backup`.
+ * @note Must execute before opening the KMS, TokenVault, or MetadataIndex so crashed rotations
+ *       restore a mutually consistent snapshot of KEK, tokens, index, audit log, and blobs.
+ */
 void GatewayEngine::recover_incomplete_rotation_if_needed(const std::filesystem::path& state_dir) {
     const auto journal_path = state_dir / "rotation.journal";
     const auto backup_dir = state_dir / ".rotation_backup";
@@ -168,6 +207,13 @@ void GatewayEngine::recover_incomplete_rotation_if_needed(const std::filesystem:
     std::filesystem::remove(journal_path, ec);
 }
 
+/*!
+ * @brief Construct the RegTech gateway engine, recovering any interrupted rotation and hardening memory.
+ * @param state_dir        Directory holding keys, encrypted token store, index, audit log, and staging.
+ * @param quorum_threshold Minimum distinct compliance officers required to authorize a release.
+ * @param kms              Optional injected KMS provider (defaults to PKCS#11 or local software KMS).
+ * @param shard_backend    Optional injected erasure shard backend (defaults to S3 env or local dir).
+ */
 GatewayEngine::GatewayEngine(const std::filesystem::path& state_dir,
                              std::size_t quorum_threshold,
                              std::shared_ptr<vault_kms::KeyManagementProvider> kms,
@@ -185,6 +231,7 @@ GatewayEngine::GatewayEngine(const std::filesystem::path& state_dir,
     std::filesystem::create_directories(shards_dir_);
 }
 
+//! Issue a single-use, time-bounded quorum release challenge for a raw identifier or token.
 ReleaseChallenge GatewayEngine::prepare_release_challenge(const std::string& raw_or_token_identifier,
                                                           std::int64_t ttl_seconds) {
     quorum_gate_.reload_public_keys();
@@ -203,6 +250,7 @@ ReleaseChallenge GatewayEngine::prepare_release_challenge(const std::string& raw
     };
 }
 
+//! Generate a deterministic synthetic CBE transaction CSV batch for demos and benchmarks.
 std::filesystem::path GatewayEngine::generate_synthetic_cbe_batch(std::size_t row_count) const {
     const auto out_path = staging_dir_ / ("cbe_raw_tx_" + std::to_string(row_count) + ".csv");
     std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
@@ -242,6 +290,13 @@ std::filesystem::path GatewayEngine::generate_synthetic_cbe_batch(std::size_t ro
     return out_path;
 }
 
+/*!
+ * @brief Stream-sanitize a raw CSV file into a 64 KiB-framed BVL3 blob, split into 2-of-3 shards,
+ *        wrap the DEK via KMS, and register the blob in the authenticated metadata index.
+ * @param raw_csv_path Path to the raw transaction CSV containing PII.
+ * @return `OffloadArtifact` containing staged blob path, metrics, and throughput statistics.
+ * @throws std::runtime_error on CSV I/O, encryption, shard upload, or index persistence failure.
+ */
 OffloadArtifact GatewayEngine::prepare_encrypted_offload(const std::filesystem::path& raw_csv_path) {
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -261,6 +316,7 @@ OffloadArtifact GatewayEngine::prepare_encrypted_offload(const std::filesystem::
     {
         std::ofstream enc_out(enc_path, std::ios::binary | std::ios::trunc);
         if (!enc_out) throw std::runtime_error("GatewayEngine: cannot write encrypted blob " + enc_path.string());
+        // Pipe sanitized CSV rows directly into the BVL3 encrypting streambuf without buffering full plaintext.
         vault_crypto::Bvl3EncryptingStreamBuf bvl3_buf(enc_out, dek, blob_name);
         std::ostream bvl3_out(&bvl3_buf);
         token_vault_.sanitize_csv_stream(in, bvl3_out, &stats, &unique_tokens);
@@ -299,6 +355,21 @@ OffloadArtifact GatewayEngine::prepare_encrypted_offload(const std::filesystem::
     };
 }
 
+//
+// Quorum-Gated Auditor Query & Erasure Recovery
+//
+
+/*!
+ * @brief Stream-decrypt a BVL2/BVL3 blob, filter rows matching `target_token`, and rehydrate PII.
+ * @param in               Seekable input stream positioned at the start of the encrypted blob.
+ * @param total_len        Total byte length of the encrypted container.
+ * @param dek              Unwrapped 256-bit DEK for this blob.
+ * @param blob_name        Blob filename authenticated as GCM AAD.
+ * @param target_token     Token to match against customer, national_id, or iban columns.
+ * @param out_matched_rows Receives formatted, rehydrated CSV rows matching `target_token`.
+ * @param out_match_count  Receives the number of matched transaction rows.
+ * @return True upon successful authenticated decryption and filtering.
+ */
 bool GatewayEngine::decrypt_and_filter_blob_stream(std::istream& in,
                                                    std::size_t total_len,
                                                    const vault_crypto::SecretKey& dek,
@@ -355,6 +426,19 @@ bool GatewayEngine::decrypt_and_filter_blob_stream(std::istream& in,
     return true;
 }
 
+/*!
+ * @brief Execute a quorum-gated regulatory audit query with single-use challenge enforcement
+ *        and automatic 2-of-3 erasure shard failover when a primary cloud blob is missing/tampered.
+ * @param raw_or_token_identifier Raw PII string or `TOK_<32-hex>` token to investigate.
+ * @param cloud_storage_dir       Directory containing synced cloud blobs (falls back to `staging_dir_`).
+ * @param blob_quorum_approvals   Detached Ed25519 compliance officer approvals.
+ * @param challenge_nonce_hex     Single-use challenge nonce from `prepare_release_challenge`.
+ * @param expires_utc             Challenge expiry timestamp.
+ * @param auditor_id              Auditor identifier logged to the tamper-evident audit chain.
+ * @return `AuditorQueryResult` with authorization outcome, restored CSV, and recovery telemetry.
+ * @throws std::invalid_argument if `auditor_id` contains ASCII control characters.
+ * @throws std::runtime_error if both primary blob and 2-of-3 shard reconstruction fail.
+ */
 AuditorQueryResult GatewayEngine::auditor_query(
     const std::string& raw_or_token_identifier,
     const std::filesystem::path& cloud_storage_dir,
@@ -403,6 +487,7 @@ AuditorQueryResult GatewayEngine::auditor_query(
 
     const auto candidate_blobs = metadata_index_.find_candidate_blobs(token);
     if (candidate_blobs.empty()) {
+        // Still require valid quorum signatures before revealing that no blobs contain this token.
         vault_index::BlobEntry dummy{"NONE", "NONE", 0, 0, ""};
         if (!quorum_gate_.verify_blob_release(
                 token, dummy, challenge_nonce_hex, expires_utc, blob_quorum_approvals)) {
@@ -436,6 +521,7 @@ AuditorQueryResult GatewayEngine::auditor_query(
             continue;
         }
         any_blob_authorized = true;
+        // Consume the single-use challenge on the first authorized blob so it cannot be replayed.
         if (!challenge_consumed) {
             metadata_index_.consume_challenge(challenge_nonce_hex);
             challenge_consumed = true;
@@ -476,6 +562,7 @@ AuditorQueryResult GatewayEngine::auditor_query(
         }
 
         if (!primary_ok) {
+            // Primary blob is missing or failed GCM verification; reconstruct from any 2 of 3 shards.
             if (!shard_backend_ || blob.padded_bytes == 0) {
                 throw std::runtime_error(
                     "GatewayEngine: primary blob missing/corrupted and erasure metadata unavailable for '" +
@@ -536,6 +623,18 @@ AuditorQueryResult GatewayEngine::auditor_query(
     return res;
 }
 
+//
+// Crash-Safe Master KEK Rotation & Utilities
+//
+
+/*!
+ * @brief Atomically rotate the master KEK, tokenizer pepper, index MAC, audit chain, and all blobs.
+ * @param new_master_kek    Replacement 256-bit master KEK.
+ * @param cloud_storage_dir Optional cloud mirror directory whose blobs are also rotated in place.
+ * @throws std::runtime_error if the KMS prohibits in-app rotation, audit chain is tampered, or any step fails.
+ * @note Snapshots all state to `.rotation_backup` and writes `IN_PROGRESS` to `rotation.journal`
+ *       before mutating live keys; any exception or crash rolls back cleanly to the backup.
+ */
 void GatewayEngine::rotate_master_kek(const vault_crypto::SecretKey& new_master_kek,
                                       const std::filesystem::path& cloud_storage_dir) {
     if (!kms_->can_rotate_master_kek_in_app()) {
@@ -566,10 +665,11 @@ void GatewayEngine::rotate_master_kek(const vault_crypto::SecretKey& new_master_
         copy_dir_contents_overwrite(cloud_storage_dir, backup_dir / "cloud_blobs");
     }
 
+    //! Per-blob staging state held between Phase 1 (decrypt/rehydrate) and Phase 2 (re-tokenize/encrypt).
     struct RotationPlan {
-        std::string blob_name;
-        std::filesystem::path plain_file;
-        vault_crypto::SecretKey dek;
+        std::string blob_name;            //!< Target encrypted blob filename.
+        std::filesystem::path plain_file; //!< Temporary 0600 rehydrated CSV path under `.rotation_backup/plain`.
+        vault_crypto::SecretKey dek;      //!< Unwrapped DEK reused to re-encrypt the rotated blob.
     };
     std::vector<RotationPlan> plans;
     plans.reserve(entries.size());
@@ -728,6 +828,7 @@ void GatewayEngine::rotate_master_kek(const vault_crypto::SecretKey& new_master_
     }
 }
 
+//! Pass through a validated `TOK_*` string or tokenize a raw PII identifier via `TokenVault`.
 std::string GatewayEngine::resolve_to_token(const std::string& raw_or_token) {
     if (raw_or_token.rfind("TOK_", 0) == 0) {
         for (unsigned char c : raw_or_token) {
@@ -740,6 +841,7 @@ std::string GatewayEngine::resolve_to_token(const std::string& raw_or_token) {
     return token_vault_.tokenize(raw_or_token);
 }
 
+//! Generate a unique monotonic blob filename `vault_batch_<epoch_ms>_<seq>.enc`.
 std::string GatewayEngine::make_blob_filename() {
     static std::atomic<std::uint64_t> seq{0};
     const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -748,6 +850,7 @@ std::string GatewayEngine::make_blob_filename() {
     return "vault_batch_" + std::to_string(ms) + "_" + std::to_string(id) + ".enc";
 }
 
+//! Render up to `max_bytes` of encrypted ciphertext as a 16-byte-per-line uppercase hex preview.
 std::string GatewayEngine::format_hex_dump(const std::uint8_t* bytes,
                                            std::size_t size,
                                            std::size_t max_bytes) {
@@ -765,6 +868,7 @@ std::string GatewayEngine::format_hex_dump(const std::uint8_t* bytes,
     return ss.str();
 }
 
+//! Overload of `format_hex_dump` accepting a `std::vector<uint8_t>`.
 std::string GatewayEngine::format_hex_dump(const std::vector<uint8_t>& bytes, std::size_t max_bytes) {
     return format_hex_dump(bytes.data(), bytes.size(), max_bytes);
 }

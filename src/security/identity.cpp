@@ -1,3 +1,9 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/security/identity.cpp
+    Purpose: Implementation of EC P-256 node identity generation, key loading checks, and SHA-256 certificate fingerprinting.
+*/
+
 #include "identity.hpp"
 
 #include <fstream>
@@ -13,12 +19,19 @@
 #endif
 
 namespace identity {
+
+//
+// Internal File & OpenSSL BIO Helpers
+//
+
 namespace detail {
 
+//! Open `path` for binary writing with owner-only permissions (0600 on POSIX).
 FILE* open_private_file(const std::filesystem::path& path) {
 #ifdef _WIN32
     return _wfopen(path.wstring().c_str(), L"wb");
 #else
+    // Create with 0600 directly and enforce via fchmod in case the file already existed with wider perms
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return nullptr;
     ::fchmod(fd, 0600);
@@ -26,12 +39,14 @@ FILE* open_private_file(const std::filesystem::path& path) {
 #endif
 }
 
+//! Read the entire binary contents of `path` into a `std::string`.
 std::string read_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open " + path.string());
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+//! Write `bytes` to `path` with restricted permissions, checking write, flush, and close for errors.
 void write_private_file(const std::filesystem::path& path, const std::string& bytes) {
     FilePtr file(open_private_file(path), &std::fclose);
     if (!file) throw std::runtime_error("cannot write " + path.string());
@@ -40,9 +55,11 @@ void write_private_file(const std::filesystem::path& path, const std::string& by
         throw std::runtime_error("could not write " + path.string());
     }
     if (std::fflush(file.get()) != 0) throw std::runtime_error("could not flush " + path.string());
+    // Release ownership before explicit fclose so we can inspect its return value for delayed write errors
     if (std::fclose(file.release()) != 0) throw std::runtime_error("could not close " + path.string());
 }
 
+//! Copy the accumulated buffer out of an OpenSSL memory `BIO`.
 std::string bio_contents(BIO* bio) {
     char* data = nullptr;
     const long length = BIO_get_mem_data(bio, &data);
@@ -52,6 +69,11 @@ std::string bio_contents(BIO* bio) {
 
 } // namespace detail
 
+//
+// Certificate Fingerprinting & Key Verification
+//
+
+//! Compute the 64-character lowercase hex SHA-256 digest of `cert`'s DER representation.
 std::string fingerprint_of(const X509* cert) {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int length = 0;
@@ -68,6 +90,7 @@ std::string fingerprint_of(const X509* cert) {
     return out;
 }
 
+//! Load a PEM X.509 certificate from `cert_path` and compute its SHA-256 fingerprint.
 std::string fingerprint_of_file(const std::filesystem::path& cert_path) {
     const std::string pem = detail::read_file(cert_path);
     detail::BioPtr bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free);
@@ -78,6 +101,7 @@ std::string fingerprint_of_file(const std::filesystem::path& cert_path) {
     return fingerprint_of(cert.get());
 }
 
+//! Return `true` if the PEM private key at `key_path` can be decoded with `passphrase`.
 bool private_key_loads(const std::filesystem::path& key_path, const std::string& passphrase) {
     try {
         const std::string pem = detail::read_file(key_path);
@@ -86,6 +110,7 @@ bool private_key_loads(const std::filesystem::path& key_path, const std::string&
         std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
             PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, const_cast<char*>(passphrase.c_str())),
             &EVP_PKEY_free);
+        // Clear OpenSSL's thread-local error queue so a failed probe does not pollute subsequent calls
         ERR_clear_error();
         return key != nullptr;
     } catch (...) {
@@ -93,15 +118,30 @@ bool private_key_loads(const std::filesystem::path& key_path, const std::string&
     }
 }
 
+//
+// Identity Generation
+//
+
+/*!
+ * @brief Generate an EC P-256 private key and self-signed X.509v3 certificate, writing both atomically.
+ * @param cert_path Destination path for the PEM certificate.
+ * @param key_path Destination path for the PEM private key.
+ * @param common_name Subject/issuer Common Name (1-64 characters).
+ * @param passphrase Optional AES-256-CBC key encryption passphrase (empty for unencrypted).
+ * @param overwrite Whether to replace existing identity files.
+ * @throws std::runtime_error on invalid inputs, OpenSSL errors, or filesystem errors.
+ */
 void generate(const std::filesystem::path& cert_path, const std::filesystem::path& key_path,
               const std::string& common_name, const std::string& passphrase, bool overwrite) {
     namespace fs = std::filesystem;
     const bool key_existed = fs::exists(key_path);
     const bool cert_existed = fs::exists(cert_path);
+    // Refuse to clobber an existing identity unless explicitly forced, because rotating breaks peer trust
     if (!overwrite && (fs::exists(cert_path) || fs::exists(key_path))) {
         throw std::runtime_error("identity files already exist (use --force to replace them, "
                                  "but then everyone who trusts your old fingerprint must trust the new one)");
     }
+    // Enforce X.509 CN maximum length (ub-common-name = 64)
     if (common_name.empty() || common_name.size() > 64) {
         throw std::runtime_error("the name must be 1 to 64 characters long");
     }
@@ -119,14 +159,17 @@ void generate(const std::filesystem::path& cert_path, const std::filesystem::pat
 
     std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), &X509_free);
     if (!cert) throw std::runtime_error("could not create a certificate");
+    // Version 2 corresponds to X.509v3 (0-indexed)
     X509_set_version(cert.get(), 2);
 
+    // Generate a positive 127-bit random serial number per RFC 5280
     std::unique_ptr<BIGNUM, decltype(&BN_free)> serial(BN_new(), &BN_free);
     if (!serial || BN_rand(serial.get(), 127, BN_RAND_TOP_ANY, BN_RAND_BOTTOM_ANY) != 1 ||
         !BN_to_ASN1_INTEGER(serial.get(), X509_get_serialNumber(cert.get()))) {
         throw std::runtime_error("could not create a serial number");
     }
 
+    // Backdate notBefore by 24h to tolerate clock skew between peers; valid for 10 years
     X509_gmtime_adj(X509_getm_notBefore(cert.get()), -24L * 60 * 60);
     X509_gmtime_adj(X509_getm_notAfter(cert.get()), 10L * 365 * 24 * 60 * 60);
 
@@ -139,6 +182,7 @@ void generate(const std::filesystem::path& cert_path, const std::filesystem::pat
         throw std::runtime_error("could not build the certificate");
     }
 
+    // Stage both PEM files to temporary siblings first so a partial failure never leaves half an identity
     fs::path key_tmp = key_path;
     fs::path cert_tmp = cert_path;
     key_tmp += ".tmp";
@@ -170,6 +214,7 @@ void generate(const std::filesystem::path& cert_path, const std::filesystem::pat
         detail::write_private_file(key_tmp, detail::bio_contents(key_bio.get()));
         detail::write_private_file(cert_tmp, detail::bio_contents(cert_bio.get()));
 
+        // Remove targets before rename for Windows compatibility (std::filesystem::rename may fail over existing files)
         if (overwrite) {
             fs::remove(cert_path);
             fs::remove(key_path);
@@ -177,6 +222,7 @@ void generate(const std::filesystem::path& cert_path, const std::filesystem::pat
         fs::rename(key_tmp, key_path);
         fs::rename(cert_tmp, cert_path);
     } catch (...) {
+        // Best-effort rollback: clean up staging files and any newly created destination files
         std::error_code ec;
         fs::remove(key_tmp, ec);
         fs::remove(cert_tmp, ec);

@@ -1,3 +1,9 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/transport/server_session.cpp
+    Purpose: Implementation of per-connection file reception, disk-budget staging, and SHA-256 verification.
+*/
+
 #include "server_session.hpp"
 
 #include <algorithm>
@@ -13,6 +19,10 @@
 namespace net = boost::asio;
 namespace fs = std::filesystem;
 
+//
+// Lifecycle & Timeout Watchdog
+//
+
 ServerSession::ServerSession(std::shared_ptr<SSLStream> socket,
                              fs::path save_dir,
                              std::shared_ptr<void> connection_slot,
@@ -26,11 +36,13 @@ ServerSession::ServerSession(std::shared_ptr<SSLStream> socket,
       events_(std::move(events)) {}
 
 ServerSession::~ServerSession() {
+    // Guarantee callers receive a terminal event even if the peer dropped mid-transfer
     if (!safe_name_.empty())
         report_done(finished_, finished_ ? final_path_.string()
                                          : "Transfer of '" + safe_name_ + "' did not complete");
     timer_.cancel();
     if (part_file_.is_open()) part_file_.close();
+    // Clean up any unverified or truncated .part staging file on failure
     if (!temp_path_.empty() && !finished_) {
         std::error_code ec;
         fs::remove(temp_path_, ec);
@@ -57,6 +69,10 @@ void ServerSession::reset_timeout() {
     start_timeout();
 }
 
+//
+// Metadata Validation & Staging Setup
+//
+
 void ServerSession::read_header() {
     net::async_read(*socket_, net::buffer(&header_, sizeof(PacketHeader)),
         [self = shared_from_this()](const boost::system::error_code& ec, std::size_t) {
@@ -71,6 +87,7 @@ void ServerSession::read_header() {
 }
 
 void ServerSession::handle_header() {
+    // Validate packet type, filename length bounds, and max file size before allocating buffers
     const AckStatus verdict = validation::check_metadata_header(header_);
     if (verdict != AckStatus::READY) {
         reject(verdict, describe(verdict));
@@ -94,6 +111,7 @@ void ServerSession::read_filename() {
                 return;
             }
             self->reset_timeout();
+            // Reject path traversal, control characters, or platform-reserved names
             if (!validation::sanitize_file_name(self->raw_name_, self->safe_name_)) {
                 self->reject(AckStatus::UNSAFE_FILENAME, "Unsafe Filename");
                 return;
@@ -108,12 +126,15 @@ void ServerSession::prepare_receive() {
     fs::create_directories(save_dir_, fs_ec);
     if (fs_ec) { reject(AckStatus::SERVER_ERROR, "Cannot create save folder"); return; }
 
+    // Refuse overwriting an existing file or colliding with a concurrent in-progress .part file
     fs::path final_path = save_dir_ / safe_name_;
     fs::path temp_path  = save_dir_ / (safe_name_ + ".part");
     if (fs::exists(final_path, fs_ec) || fs::exists(temp_path, fs_ec)) {
         reject(AckStatus::ALREADY_EXISTS, "File already exists or is already being received");
         return;
     }
+
+    // Reserve the full declared size up front so concurrent sessions cannot exhaust the filesystem
     const auto space_info = fs::space(save_dir_, fs_ec);
     if (fs_ec) { reject(AckStatus::SERVER_ERROR, "Cannot check free disk space"); return; }
     auto reservation = disk_budget_->try_reserve(file_size_, space_info.available);
@@ -132,8 +153,13 @@ void ServerSession::prepare_receive() {
     }
 
     buffer_.resize(FileStreamer::CHUNK_SIZE);
+    // Signal READY so the client begins streaming raw file payload bytes
     send_ack(AckStatus::READY, [self = shared_from_this()] { self->read_next_chunk(); });
 }
+
+//
+// Chunk Reception & Streaming Verification
+//
 
 void ServerSession::read_next_chunk() {
     uint64_t remaining = file_size_ - bytes_received_;
@@ -149,8 +175,10 @@ void ServerSession::read_next_chunk() {
         }
     }
 
+    // Once all declared payload bytes have arrived, read the 47-byte END_OF_FILE sentinel
     if (remaining == 0) { read_eof_header(); return; }
 
+    // Cap the read size to `remaining` so we never consume bytes belonging to the trailing EOF header
     std::size_t to_read = static_cast<std::size_t>(std::min<uint64_t>(remaining, buffer_.size()));
     net::async_read(*socket_, net::buffer(buffer_.data(), to_read),
         [self = shared_from_this()](const boost::system::error_code& ec, std::size_t n) {
@@ -186,12 +214,17 @@ void ServerSession::read_eof_header() {
         });
 }
 
+//
+// Integrity Commit, ACKs & TLS Teardown
+//
+
 void ServerSession::finish_transfer() {
     if (eof_header_.msg_type != static_cast<uint8_t>(MessageType::END_OF_FILE)) {
         reject(AckStatus::BAD_REQUEST, "Expected END_OF_FILE packet");
         return;
     }
 
+    // Flush and close before hashing/renaming so buffered write errors are caught
     part_file_.close();
     if (part_file_.fail()) {
         send_ack(AckStatus::SERVER_ERROR, [self = shared_from_this()] {
@@ -209,6 +242,7 @@ void ServerSession::finish_transfer() {
         return;
     }
 
+    // Constant-time comparison against the sender's declared SHA-256 digest
     if (CRYPTO_memcmp(digest.data(), header_.file_hash, digest.size()) != 0) {
         std::cerr << "[SERVER] HASH MISMATCH. Discarding " << safe_name_ << '\n';
         send_ack(AckStatus::HASH_MISMATCH, [self = shared_from_this()] {
@@ -217,6 +251,7 @@ void ServerSession::finish_transfer() {
         return;
     }
 
+    // Atomically promote verified .part file to its final destination path
     std::error_code rename_ec;
     fs::rename(temp_path_, final_path_, rename_ec);
     if (rename_ec) {
@@ -250,6 +285,7 @@ void ServerSession::shutdown_tls() {
             self->socket_->lowest_layer().shutdown(net::ip::tcp::socket::shutdown_both, ignored_ec);
             self->socket_->lowest_layer().close(ignored_ec);
 
+            // Treat peer-initiated EOF / stream_truncated / reset as normal post-ACK teardown
             if (ec && ec != net::error::eof &&
                 ec != boost::asio::ssl::error::stream_truncated &&
                 ec != net::error::operation_aborted &&
@@ -265,6 +301,7 @@ void ServerSession::send_ack(AckStatus status, std::function<void()> on_sent) {
     ack_header_.payload_len = boost::endian::native_to_big(static_cast<uint32_t>(1));
     ack_status_             = static_cast<uint8_t>(status);
 
+    // Scatter-gather write guarantees the 47-byte header and 1-byte status are queued atomically
     std::array<net::const_buffer, 2> bufs{
         net::buffer(&ack_header_, sizeof(PacketHeader)),
         net::buffer(&ack_status_, 1)

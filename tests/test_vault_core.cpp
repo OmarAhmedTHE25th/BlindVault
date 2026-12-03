@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: tests/test_vault_core.cpp
+    Purpose: Comprehensive unit and integration tests for at-rest crypto (BVL2/BVL3),
+             PII tokenization, RFC 4180 CSV streaming, 2-of-3 erasure coding, Ed25519
+             quorum release, KEK rotation, atomic 0600 I/O, S3 sharding, and TLS/control-plane security.
+*/
 #include <gtest/gtest.h>
 #include <array>
 #include <atomic>
@@ -45,6 +52,7 @@
 
 namespace {
 
+//! Scoped temporary directory that creates a unique workspace and removes it on destruction.
 class TempDir {
 public:
     TempDir() {
@@ -57,12 +65,20 @@ public:
         std::error_code ec;
         std::filesystem::remove_all(path_, ec);
     }
+    //! Return the root path of the temporary directory.
     [[nodiscard]] std::filesystem::path path() const { return path_; }
+    //! Return the path of a named file inside the temporary directory.
     [[nodiscard]] std::filesystem::path file(const std::string& name) const { return path_ / name; }
 private:
-    std::filesystem::path path_;
+    std::filesystem::path path_; //!< Root path of the temporary test workspace.
 };
 
+/*!
+    Mock KeyManagementProvider simulating a hardware HSM whose master KEK
+    cannot be rotated in-application. Records whether rotate_master_kek was
+    unexpectedly invoked so tests can assert fail-fast behavior prior to any
+    blob or index mutation.
+*/
 class NonRotatableKmsProvider final : public vault_kms::KeyManagementProvider {
 public:
     NonRotatableKmsProvider()
@@ -101,12 +117,13 @@ public:
         return "Test-NonRotatable-HSM";
     }
 
-    mutable bool rotate_called_ = false;
+    mutable bool rotate_called_ = false; //!< Tracks whether rotate_master_kek() was invoked.
 
 private:
-    vault_crypto::SecretKey master_;
+    vault_crypto::SecretKey master_;     //!< Ephemeral in-memory master KEK for test wrapping/HMACs.
 };
 
+//! Generate three offline Ed25519 officer keypairs, installing only public keys on the gateway.
 // Helper: generates 3 offline officer Ed25519 keypairs and installs ONLY *.pub on the Gateway
 void setup_offline_officers(const std::filesystem::path& offline_priv_dir,
                             const std::filesystem::path& gateway_pub_dir) {
@@ -119,6 +136,7 @@ void setup_offline_officers(const std::filesystem::path& offline_priv_dir,
     }
 }
 
+//! Produce an offline Ed25519 OfficerApproval signature bound to the target token, blob, nonce, and expiry.
 vault_index::OfficerApproval sign_offline(const std::filesystem::path& offline_priv_dir,
                                           const std::string& officer_id,
                                           const std::string& target_token,
@@ -138,6 +156,7 @@ vault_index::OfficerApproval sign_offline(const std::filesystem::path& offline_p
     };
 }
 
+//! RAII guard that temporarily unsets BLINDVAULT_PKCS11_MODULE so tests run in software KMS mode.
 class ScopedSoftwareKmsMode {
 public:
     ScopedSoftwareKmsMode() {
@@ -157,13 +176,16 @@ public:
     }
 
 private:
-    std::string saved_;
+    std::string saved_; //!< Saved BLINDVAULT_PKCS11_MODULE value restored on destruction.
 };
 
 } // namespace
 
-// ---------------- AES-256-GCM At-Rest Crypto (v2 BVL2 Envelope) ----------------
+//
+// AES-256-GCM At-Rest Crypto (v2 BVL2 Envelope)
+//
 
+//! Verify AES-256-GCM BVL2 envelope encryption, magic header, and traffic-padded round-trip decryption.
 TEST(VaultCrypto, RoundTripEncryptAndDecrypt) {
     const auto key = vault_crypto::generate_key();
     const std::string secret_csv = "TXN1001,2026-11-17T10:00:00Z,TOK_1234567890abcdef,5000.00,InstaPay\n";
@@ -180,6 +202,7 @@ TEST(VaultCrypto, RoundTripEncryptAndDecrypt) {
     EXPECT_EQ(decrypted.as_string(), secret_csv);
 }
 
+//! Verify that swapping blob names between envelopes fails GCM AAD authentication.
 TEST(VaultCrypto, RejectsBlobNameSwapViaAad) {
     const auto key = vault_crypto::generate_key();
     const std::string plaintext = "blob-a-record";
@@ -198,6 +221,7 @@ TEST(VaultCrypto, RejectsBlobNameSwapViaAad) {
         std::runtime_error);
 }
 
+//! Verify that 32-byte SecretKey hex encoding and decoding round-trip losslessly.
 TEST(VaultCrypto, KeyHexRoundTrip) {
     const auto key = vault_crypto::generate_key();
     const std::string hex = vault_crypto::bytes_to_hex(key.data(), vault_crypto::SecretKey::size());
@@ -210,6 +234,7 @@ TEST(VaultCrypto, KeyHexRoundTrip) {
     EXPECT_EQ(restored, key);
 }
 
+//! Verify that decryption throws on wrong key or flipped ciphertext/tag bits.
 TEST(VaultCrypto, DetectsTamperedCiphertextOrWrongKey) {
     const auto key = vault_crypto::generate_key();
     const auto wrong_key = vault_crypto::generate_key();
@@ -221,8 +246,11 @@ TEST(VaultCrypto, DetectsTamperedCiphertextOrWrongKey) {
     EXPECT_THROW(vault_crypto::decrypt_envelope(envelope.data(), envelope.size(), key, true), std::runtime_error);
 }
 
-// ---------------- PII & IP Tokenizer ----------------
+//
+// PII & IP Tokenizer
+//
 
+//! Verify deterministic 128-bit tokenization, IP redaction, and full record rehydration.
 TEST(Tokenizer, DeterministicTokensAndIpMasking) {
     TempDir dir;
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.file("test.kek"));
@@ -268,6 +296,7 @@ TEST(Tokenizer, DeterministicTokensAndIpMasking) {
     EXPECT_EQ(restored.iban, "EG380019000500000000263181000");
 }
 
+//! Verify that flushed token mappings persist and detokenize cleanly across TokenVault reloads.
 TEST(Tokenizer, PersistsAcrossReloads) {
     TempDir dir;
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.file("test.kek"));
@@ -286,8 +315,11 @@ TEST(Tokenizer, PersistsAcrossReloads) {
     }
 }
 
-// ---------------- Hardened Vault Features (RFC 3394, 64KiB Pad, 2-of-3 Erasure, Ed25519 2-of-3 Quorum) ----------------
+//
+// Hardened Vault Features (RFC 3394, 64 KiB Pad, 2-of-3 Erasure, Ed25519 Quorum)
+//
 
+//! Verify RFC 3394 AES-KW DEK wrapping/unwrapping and 64 KiB traffic-analysis bucket padding.
 TEST(VaultHardening, Rfc3394KeyWrapAnd64KiBTrafficPadding) {
     const auto kek = vault_crypto::generate_key();
     const auto dek = vault_crypto::generate_key();
@@ -309,6 +341,7 @@ TEST(VaultHardening, Rfc3394KeyWrapAnd64KiBTrafficPadding) {
     EXPECT_EQ(dec.as_string(), tiny_csv);
 }
 
+//! Verify that 2-of-3 XOR erasure coding reconstructs and decrypts an envelope after losing one shard.
 TEST(VaultHardening, TwoOfThreeErasureCodingSurvivesCloudNodeLoss) {
     const auto dek = vault_crypto::generate_key();
     const std::string payload = "CRITICAL_CBE_LEDGER_BATCH_2026";
@@ -322,6 +355,7 @@ TEST(VaultHardening, TwoOfThreeErasureCodingSurvivesCloudNodeLoss) {
     EXPECT_EQ(dec.as_string(), payload);
 }
 
+//! Verify end-to-end 2-of-3 Ed25519 quorum enforcement, exact column matching, replay rejection, and HMAC tamper detection.
 TEST(VaultHardening, EndToEndTokenSearchExactColumnMatchTamperIndexAndChainedAudit) {
     TempDir dir;
     const auto cloud_bucket     = dir.file("cloud_bucket");
@@ -425,6 +459,7 @@ TEST(VaultHardening, EndToEndTokenSearchExactColumnMatchTamperIndexAndChainedAud
     EXPECT_THROW(vault_gateway::GatewayEngine(state_dir, 2), std::runtime_error);
 }
 
+//! Verify that TokenVault persists BVTK-encrypted token maps on disk with zero plaintext PII leakage.
 TEST(Tokenizer, PersistsAcrossReloadsEncryptedAtRest) {
     TempDir dir;
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.file("test.kek"));
@@ -454,6 +489,7 @@ TEST(Tokenizer, PersistsAcrossReloadsEncryptedAtRest) {
     }
 }
 
+//! Verify that KMS-derived tokenizer pepper yields identical token lookups across separate KMS instances.
 TEST(Tokenizer, DerivedPepperPersistsAcrossKmsInstances) {
     TempDir dir;
     const auto kek_path = dir.file("test.kek");
@@ -474,6 +510,7 @@ TEST(Tokenizer, DerivedPepperPersistsAcrossKmsInstances) {
     }
 }
 
+//! Verify that KEK rotation aborts before mutating blobs or index when KMS forbids in-app rotation.
 TEST(VaultHardening, HsmRotationFailsBeforeBlobOrIndexMutation) {
     TempDir dir;
     const auto state_dir = dir.file("bank_state");
@@ -510,6 +547,7 @@ TEST(VaultHardening, HsmRotationFailsBeforeBlobOrIndexMutation) {
     EXPECT_EQ(index_before, index_after);
 }
 
+//! Verify that master KEK rotation rewraps DEKs, re-authenticates the audit chain, and preserves quorum decryption.
 TEST(VaultHardening, MasterKekRotationRewrapsAndReauthenticates) {
     ScopedSoftwareKmsMode sw_kms_guard;
     TempDir dir;
@@ -556,6 +594,7 @@ TEST(VaultHardening, MasterKekRotationRewrapsAndReauthenticates) {
 
 namespace {
 
+//! Encode raw bytes as standard Base64 for test control-plane Ed25519 public key fixtures.
 std::string b64_encode_test(const uint8_t* data, std::size_t len) {
     static constexpr char kTable[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -575,6 +614,11 @@ std::string b64_encode_test(const uint8_t* data, std::size_t len) {
     return out;
 }
 
+/*!
+    Lightweight loopback HTTP server emulating an S3-compatible object store
+    for multi-bucket erasure shard tests. Validates presence of AWS SigV4
+    headers on PUT, GET, and HEAD requests and stores objects in memory.
+*/
 class MockS3Server {
 public:
     MockS3Server()
@@ -587,8 +631,10 @@ public:
 
     ~MockS3Server() { stop(); }
 
+    //! Return the ephemeral loopback TCP port bound by this mock server.
     uint16_t port() const noexcept { return port_; }
 
+    //! Stop accepting connections and join the background I/O worker thread.
     void stop() {
         if (stopped_.exchange(true)) return;
         boost::asio::post(ioc_, [this]() {
@@ -599,17 +645,20 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
+    //! Return the number of objects currently stored in this mock bucket.
     std::size_t object_count() const {
         std::lock_guard lock(mu_);
         return objects_.size();
     }
 
+    //! Return the Authorization header observed on the most recent HTTP request.
     std::string last_auth_header() const {
         std::lock_guard lock(mu_);
         return last_auth_;
     }
 
 private:
+    //! Queue an asynchronous TCP accept for the next incoming S3 request.
     void start_accept() {
         if (stopped_.load()) return;
         auto sock = std::make_shared<boost::asio::ip::tcp::socket>(ioc_);
@@ -620,6 +669,7 @@ private:
         });
     }
 
+    //! Parse a single HTTP request, check SigV4 headers, and serve PUT/GET/HEAD operations.
     void handle_connection(boost::asio::ip::tcp::socket& sock) {
         namespace beast = boost::beast;
         namespace http = beast::http;
@@ -673,18 +723,23 @@ private:
         }
     }
 
-    boost::asio::io_context ioc_;
-    boost::asio::ip::tcp::acceptor acceptor_;
-    uint16_t port_ = 0;
-    std::atomic<bool> stopped_{false};
-    std::thread worker_;
-    mutable std::mutex mu_;
-    std::map<std::string, std::vector<uint8_t>> objects_;
-    std::string last_auth_;
+    boost::asio::io_context ioc_;                        //!< Boost.Asio I/O context driving the mock acceptor.
+    boost::asio::ip::tcp::acceptor acceptor_;            //!< Loopback TCP acceptor for incoming HTTP requests.
+    uint16_t port_ = 0;                                  //!< Ephemeral TCP port assigned by the OS.
+    std::atomic<bool> stopped_{false};                   //!< Shutdown flag preventing new accepts.
+    std::thread worker_;                                 //!< Background thread running ioc_.run().
+    mutable std::mutex mu_;                              //!< Mutex guarding objects_ and last_auth_.
+    std::map<std::string, std::vector<uint8_t>> objects_; //!< In-memory object store keyed by HTTP target path.
+    std::string last_auth_;                              //!< Last Authorization header received by the server.
 };
 
 } // namespace
 
+//
+// Quorum Gate, BVL3 Streaming & Recovery
+//
+
+//! Verify quorum target-token binding, persisted single-use nonce replay rejection, and TTL expiry enforcement.
 TEST(QuorumGate, ReplayAndExpiryAndTargetBinding) {
     TempDir dir;
     const auto cloud_bucket = dir.file("cloud");
@@ -764,6 +819,7 @@ TEST(QuorumGate, ReplayAndExpiryAndTargetBinding) {
     EXPECT_FALSE(persisted_replay.authorized);
 }
 
+//! Verify multi-frame BVL3 streaming encryption, tamper/frame-swap detection, and automatic legacy BVL2 decryption.
 TEST(VaultCrypto, Bvl3StreamingAndAutoLegacyBvl2Decrypt) {
     const auto dek = vault_crypto::generate_key();
     std::string big_payload;
@@ -832,6 +888,7 @@ TEST(VaultCrypto, Bvl3StreamingAndAutoLegacyBvl2Decrypt) {
     EXPECT_EQ(bvl2_restored, small);
 }
 
+//! Verify that streaming CSV sanitization and rehydration match batch mode and collect all emitted tokens.
 TEST(Tokenizer, StreamingParityWithBatchAndTokenSet) {
     TempDir dir;
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.file("k.kek"));
@@ -861,6 +918,7 @@ TEST(Tokenizer, StreamingParityWithBatchAndTokenSet) {
     EXPECT_NE(rehy_out.str().find("Mona El-Sayed"), std::string::npos);
 }
 
+//! Verify automatic 2-of-3 erasure shard recovery when the primary cloud blob is missing or corrupted.
 TEST(VaultHardening, AutomaticTwoOfThreeErasureShardRecovery) {
     TempDir dir;
     const auto cloud_bucket = dir.file("cloud");
@@ -928,6 +986,7 @@ TEST(VaultHardening, AutomaticTwoOfThreeErasureShardRecovery) {
     EXPECT_NE(log_str.find("SHARD_RECOVERY"), std::string::npos);
 }
 
+//! Verify that an interrupted KEK rotation rolls back cleanly from .rotation_backup on GatewayEngine restart.
 TEST(VaultHardening, CrashSafeKekRotationRecoveryOnRestart) {
     ScopedSoftwareKmsMode sw_kms_guard;
     TempDir dir;
@@ -985,6 +1044,11 @@ TEST(VaultHardening, CrashSafeKekRotationRecoveryOnRestart) {
     EXPECT_NE(q.restored_csv.find("TXN_SAFE"), std::string::npos);
 }
 
+//
+// S3 Multi-Bucket Sharding, Control Plane & PKCS#11 HSM
+//
+
+//! Verify S3 URL parsing, deterministic AWS SigV4 signing, and 2-of-3 shard recovery across a bucket outage.
 TEST(S3ShardBackend, ParseUrlSigV4AndMockMultiBucketRecovery) {
     const auto parsed = vault_gateway::parse_s3_endpoint_url(
         "https://AKIATEST:SECRETTEST@s3.eu-central-1.amazonaws.com:8443/blindvault-b0/prod/shards");
@@ -1076,6 +1140,7 @@ TEST(S3ShardBackend, ParseUrlSigV4AndMockMultiBucketRecovery) {
     EXPECT_NE(res.restored_csv.find("TXN_S3"), std::string::npos);
 }
 
+//! Verify control URL parsing and Ed25519 UDP reflection packet authentication for IPv4, IPv6, tampering, and nonce mismatch.
 TEST(ControlClient, VerifiesEd25519UdpReflectionIpv4AndIpv6) {
     const auto ep1 = control_plane::parse_control_url("https://ctrl.example.com/ws");
     EXPECT_TRUE(ep1.use_tls);
@@ -1155,6 +1220,7 @@ TEST(ControlClient, VerifiesEd25519UdpReflectionIpv4AndIpv6) {
     EXPECT_FALSE(control_plane::ControlClient::verify_udp_reflection_packet(v4_pkt, pub_b64, other_nonce).has_value());
 }
 
+//! Verify PKCS#11 SoftHSMv2 non-extractable KEK offload, cross-instance reload, and quorum audit release.
 TEST(VaultHsm, Pkcs11HardwareRoundTripAndNonExtractableKek) {
 #ifdef _WIN32
     GTEST_SKIP() << "POSIX PKCS#11 SoftHSMv2 test skipped on Windows";
@@ -1210,8 +1276,11 @@ TEST(VaultHsm, Pkcs11HardwareRoundTripAndNonExtractableKek) {
 #endif
 }
 
-// ---------------- RFC 4180 Streaming CSV Parser & Strict Schema Validation ----------------
+//
+// RFC 4180 Streaming CSV Parser & Strict Schema Validation
+//
 
+//! Verify chunk-boundary invariance, multi-line quoted CSV sanitization/rehydration, and KEK rotation parity.
 TEST(Tokenizer, Rfc4180MultilineQuotedFieldsAndEscapedQuotes) {
     TempDir dir;
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.file("rfc.kek"));
@@ -1358,6 +1427,7 @@ TEST(Tokenizer, Rfc4180MultilineQuotedFieldsAndEscapedQuotes) {
     }
 }
 
+//! Verify that both batch and streaming CSV paths reject under/over-column rows, unclosed quotes, and stray quotes.
 TEST(Tokenizer, StrictSchemaValidationRejectsMalformedCsv) {
     TempDir dir;
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.file("strict.kek"));
@@ -1428,10 +1498,14 @@ TEST(Tokenizer, StrictSchemaValidationRejectsMalformedCsv) {
         std::runtime_error);
 }
 
-// ---------------- 128-Bit Tokenization & Deterministic Collision Resolution ----------------
+//
+// 128-Bit Tokenization & Deterministic Collision Resolution
+//
 
 namespace vault_token {
+//! Friend test accessor exposing internal token candidate derivation and map injection for collision tests.
 struct TokenVaultTestAccessor {
+    //! Compute the deterministic 128-bit candidate token for a given input and collision attempt index.
     static std::string compute_candidate(const TokenVault& v,
                                          std::string_view input,
                                          std::uint64_t attempt) {
@@ -1439,6 +1513,7 @@ struct TokenVaultTestAccessor {
         return v.compute_token_unlocked(input, attempt);
     }
 
+    //! Inject a pre-existing token-to-plaintext mapping to force deterministic hash collisions in tests.
     static void inject_reverse_mapping(TokenVault& v,
                                        const std::string& token,
                                        const std::string& raw) {
@@ -1450,6 +1525,7 @@ struct TokenVaultTestAccessor {
 };
 } // namespace vault_token
 
+//! Verify deterministic 128-bit collision rehashing across chained collisions and reloads without aliasing.
 TEST(Tokenizer, Token128BitAndDeterministicCollisionResolution) {
     TempDir dir;
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.file("col.kek"));
@@ -1515,38 +1591,47 @@ TEST(Tokenizer, Token128BitAndDeterministicCollisionResolution) {
     }
 }
 
-// ---------------- Atomic, Durable, 0600 Secret File Writer ----------------
+//
+// Atomic, Durable, 0600 Secret File Writer
+//
 
 #ifndef _WIN32
 namespace {
 
+/*!
+    Fault-injection state and call recorder for POSIX file I/O shims
+    (open, write, fsync, close, rename, unlink). Used to verify exact
+    durability ordering, partial-write/EINTR retries, errno preservation,
+    and staging-file cleanup across simulated syscall failures.
+*/
 struct SyscallFaultState {
-    int fail_open_after = -1;
-    int open_errno = EACCES;
-    int fail_write_after = -1;
-    int write_errno = ENOSPC;
-    std::size_t max_write_chunk = 0; // 0 = unlimited
-    bool inject_eintr_on_write = false;
-    int fail_fsync_after = -1;
-    int fsync_errno = EIO;
-    int fail_close_after = -1;
-    int close_errno = EIO;
-    int fail_rename_after = -1;
-    int rename_errno = EXDEV;
+    int fail_open_after = -1;               //!< Zero-based open() call index to fail (-1 disables).
+    int open_errno = EACCES;                //!< Errno value injected when open() fails.
+    int fail_write_after = -1;              //!< Zero-based write() call index to fail (-1 disables).
+    int write_errno = ENOSPC;               //!< Errno value injected when write() fails.
+    std::size_t max_write_chunk = 0;        //!< Maximum bytes written per write() call (0 = unlimited).
+    bool inject_eintr_on_write = false;     //!< Inject a transient EINTR on the first write() call.
+    int fail_fsync_after = -1;              //!< Zero-based fsync() call index to fail (-1 disables).
+    int fsync_errno = EIO;                  //!< Errno value injected when fsync() fails.
+    int fail_close_after = -1;              //!< Zero-based close() call index to fail (-1 disables).
+    int close_errno = EIO;                  //!< Errno value injected when close() fails.
+    int fail_rename_after = -1;             //!< Zero-based rename() call index to fail (-1 disables).
+    int rename_errno = EXDEV;               //!< Errno value injected when rename() fails.
 
-    int open_calls = 0;
-    int write_calls = 0;
-    int fsync_calls = 0;
-    int close_calls = 0;
-    int rename_calls = 0;
-    int unlink_calls = 0;
-    int first_open_flags = 0;
-    unsigned int first_open_mode = 0;
-    std::vector<std::string> call_sequence;
+    int open_calls = 0;                     //!< Total open() invocations recorded.
+    int write_calls = 0;                    //!< Total write() invocations recorded.
+    int fsync_calls = 0;                    //!< Total fsync() invocations recorded.
+    int close_calls = 0;                    //!< Total close() invocations recorded.
+    int rename_calls = 0;                   //!< Total rename() invocations recorded.
+    int unlink_calls = 0;                   //!< Total unlink() invocations recorded.
+    int first_open_flags = 0;               //!< Flags passed to the first open() call.
+    unsigned int first_open_mode = 0;       //!< Mode bits passed to the first open() call.
+    std::vector<std::string> call_sequence; //!< Ordered trace of syscall names invoked during the operation.
 };
 
 SyscallFaultState* g_fault_state = nullptr;
 
+//! Fault-injecting open() shim that records flags/mode and optionally fails with configured errno.
 int fault_open(const char* path, int flags, unsigned int mode) {
     auto* st = g_fault_state;
     const int idx = st->open_calls++;
@@ -1564,6 +1649,7 @@ int fault_open(const char* path, int flags, unsigned int mode) {
     return ::open(path, flags, static_cast<mode_t>(mode));
 }
 
+//! Fault-injecting write() shim supporting partial writes, EINTR injection, and configured failures.
 ssize_t fault_write(int fd, const void* buf, std::size_t count) {
     auto* st = g_fault_state;
     const int idx = st->write_calls++;
@@ -1580,6 +1666,7 @@ ssize_t fault_write(int fd, const void* buf, std::size_t count) {
     return ::write(fd, buf, n);
 }
 
+//! Fault-injecting fsync() shim recording file and directory sync calls.
 int fault_fsync(int fd) {
     auto* st = g_fault_state;
     const int idx = st->fsync_calls++;
@@ -1591,6 +1678,7 @@ int fault_fsync(int fd) {
     return ::fsync(fd);
 }
 
+//! Fault-injecting close() shim that closes the underlying fd before returning a simulated error.
 int fault_close(int fd) {
     auto* st = g_fault_state;
     const int idx = st->close_calls++;
@@ -1604,6 +1692,7 @@ int fault_close(int fd) {
     return ::close(fd);
 }
 
+//! Fault-injecting rename() shim for testing atomic replacement failure paths.
 int fault_rename(const char* oldpath, const char* newpath) {
     auto* st = g_fault_state;
     const int idx = st->rename_calls++;
@@ -1615,6 +1704,7 @@ int fault_rename(const char* oldpath, const char* newpath) {
     return ::rename(oldpath, newpath);
 }
 
+//! Recording unlink() shim tracking temporary staging file cleanups.
 int fault_unlink(const char* path) {
     auto* st = g_fault_state;
     st->unlink_calls++;
@@ -1622,6 +1712,7 @@ int fault_unlink(const char* path) {
     return ::unlink(path);
 }
 
+//! Assemble a PosixFileOps dispatch table wired to the fault-injecting syscall shims.
 vault_crypto::detail::PosixFileOps make_fault_ops() {
     return vault_crypto::detail::PosixFileOps{
         &fault_open,
@@ -1633,6 +1724,7 @@ vault_crypto::detail::PosixFileOps make_fault_ops() {
     };
 }
 
+//! Count leftover temporary staging files containing ".tmp." in the given directory.
 std::size_t count_tmp_files(const std::filesystem::path& dir) {
     std::size_t n = 0;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
@@ -1645,6 +1737,7 @@ std::size_t count_tmp_files(const std::filesystem::path& dir) {
 
 } // namespace
 
+//! Verify that write_secret_file_0600 enforces 0600 at open(), retries partial/EINTR writes, and fsyncs file and parent dir.
 TEST(VaultCrypto, WriteSecretFile0600AtomicPermissionsAndDurability) {
     TempDir dir;
     const auto target = dir.file("master.secret");
@@ -1694,6 +1787,7 @@ TEST(VaultCrypto, WriteSecretFile0600AtomicPermissionsAndDurability) {
     EXPECT_EQ(std::string(disk_bytes.begin(), disk_bytes.end()), payload);
 }
 
+//! Verify that every POSIX syscall failure path preserves errno, unlinks temp files, and leaves the target intact.
 TEST(VaultCrypto, WriteSecretFile0600SimulatedSyscallFailures) {
     TempDir dir;
     const auto target = dir.file("protected.secret");
@@ -1853,8 +1947,11 @@ TEST(VaultCrypto, WriteSecretFile0600SimulatedSyscallFailures) {
 }
 #endif
 
-// ---------------- CsvStreamParser Bounds, TOK_ Prefix Hardening, SecureString Wipe, BVL3 Atomic Staging, Windows ACL ----------------
+//
+// CsvStreamParser Bounds, TOK_ Hardening, SecureString Wipe & Atomic Staging
+//
 
+//! Verify that CsvStreamParser enforces field size, total record size, and column count memory limits.
 TEST(Tokenizer, CsvStreamParserEnforcesMemoryBounds) {
     // 1. Field size limit: exact limit succeeds, limit + 1 throws FieldSizeLimitExceeded
     {
@@ -1924,6 +2021,7 @@ TEST(Tokenizer, CsvStreamParserEnforcesMemoryBounds) {
     }
 }
 
+//! Verify that spoofed or unissued "TOK_..." strings are tokenized rather than passed through, while issued tokens stay idempotent.
 TEST(Tokenizer, RejectsSpoofedAndUnknownTokPrefixBypass) {
     TempDir dir;
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.file("tok_guard.kek"));
@@ -1980,6 +2078,11 @@ TEST(Tokenizer, RejectsSpoofedAndUnknownTokPrefixBypass) {
 
 namespace {
 
+/*!
+    Mock KeyManagementProvider whose wrap_dek_hex() always throws.
+    Used to verify that TokenVault::flush() cleanses plaintext buffers
+    via SecureString destructors even when KMS wrapping fails mid-flush.
+*/
 class FailingWrapKmsProvider final : public vault_kms::KeyManagementProvider {
 public:
     FailingWrapKmsProvider() : master_(vault_crypto::generate_key()) {}
@@ -2004,13 +2107,14 @@ public:
     [[nodiscard]] std::string backend_description() const override { return "Test-FailingWrap"; }
 
 private:
-    vault_crypto::SecretKey master_;
+    vault_crypto::SecretKey master_; //!< Ephemeral key used only for tokenizer pepper derivation.
 };
 
 std::atomic<std::size_t> g_wipe_events{0};
 std::atomic<std::size_t> g_max_wiped_len{0};
 std::atomic<bool> g_all_bytes_zeroed{true};
 
+//! Observer callback invoked after SecureString memory cleansing to verify full zeroization and wiped length.
 void secure_string_wipe_hook(const char* data, std::size_t len) {
     if (!data || len == 0) return;
     g_wipe_events.fetch_add(1, std::memory_order_relaxed);
@@ -2026,6 +2130,7 @@ void secure_string_wipe_hook(const char* data, std::size_t len) {
 }
 
 #ifdef _WIN32
+//! Assert that a Windows file has a protected DACL granting access exclusively to the current user and LocalSystem.
 void verify_windows_owner_only_dacl(const std::filesystem::path& target) {
     HANDLE raw_token = nullptr;
     ASSERT_TRUE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token));
@@ -2091,6 +2196,7 @@ void verify_windows_owner_only_dacl(const std::filesystem::path& target) {
 
 } // namespace
 
+//! Verify that SecureString zeroes all plaintext bytes when TokenVault::flush() throws during KMS wrap.
 TEST(Tokenizer, SecureStringCleansesPlaintextOnFlushException) {
     TempDir dir;
     auto kms = std::make_shared<FailingWrapKmsProvider>();
@@ -2111,6 +2217,7 @@ TEST(Tokenizer, SecureStringCleansesPlaintextOnFlushException) {
     EXPECT_TRUE(g_all_bytes_zeroed.load(std::memory_order_relaxed));
 }
 
+//! Verify that atomic BVL3 file decryption succeeds on valid streams and deletes staging files on mid-stream tamper.
 TEST(VaultCrypto, Bvl3AtomicFileDecryptionDeletesTempOnMidStreamFailure) {
     TempDir dir;
     const auto dek = vault_crypto::generate_key();
@@ -2160,6 +2267,7 @@ TEST(VaultCrypto, Bvl3AtomicFileDecryptionDeletesTempOnMidStreamFailure) {
     EXPECT_EQ(temp_leftovers, 0u);
 }
 
+//! Verify that streaming CSV sanitization and rehydration cleanse the full allocated row_buf capacity after a large row.
 TEST(Tokenizer, StreamingCsvRowBufCleansesFullCapacityAfterLargeThenSmallRow) {
     TempDir dir;
     auto kms = std::make_shared<vault_kms::LocalSoftwareKmsProvider>(dir.file("rowbuf.kek"));
@@ -2218,6 +2326,7 @@ TEST(Tokenizer, StreamingCsvRowBufCleansesFullCapacityAfterLargeThenSmallRow) {
 }
 
 #ifndef _WIN32
+//! Verify POSIX 0600 staging permissions, partial-write retries, and temp cleanup on syscall/auth failures during BVL3 decryption.
 TEST(VaultCrypto, Bvl3AtomicFileDecryptionPermissionsAndSyscallFailures) {
     TempDir dir;
     const auto dek = vault_crypto::generate_key();
@@ -2329,6 +2438,7 @@ TEST(VaultCrypto, Bvl3AtomicFileDecryptionPermissionsAndSyscallFailures) {
 #endif
 
 #ifdef _WIN32
+//! Verify that write_secret_file_0600 applies a protected owner-and-SYSTEM-only DACL on Windows.
 TEST(VaultCrypto, WriteSecretFile0600EnforcesWindowsOwnerOnlyDacl) {
     TempDir dir;
     const auto target = dir.file("win_owner_only.secret");
@@ -2336,6 +2446,7 @@ TEST(VaultCrypto, WriteSecretFile0600EnforcesWindowsOwnerOnlyDacl) {
     verify_windows_owner_only_dacl(target);
 }
 
+//! Verify that decrypt_stream_to_file_atomic applies a protected owner-and-SYSTEM-only DACL on Windows.
 TEST(VaultCrypto, Bvl3AtomicFileDecryptionEnforcesWindowsOwnerOnlyDacl) {
     TempDir dir;
     const auto dek = vault_crypto::generate_key();
@@ -2358,6 +2469,7 @@ using EvpPkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
 using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
 
+//! Generate an ephemeral ECDSA P-256 private key for test TLS certificates.
 EvpPkeyPtr generate_ec_p256_key() {
     std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> pctx(
         EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free);
@@ -2372,6 +2484,7 @@ EvpPkeyPtr generate_ec_p256_key() {
     return EvpPkeyPtr(raw, &EVP_PKEY_free);
 }
 
+//! Attach an X.509v3 extension (such as basicConstraints, keyUsage, or SAN) to a certificate.
 void add_x509_ext(X509* cert, X509* issuer, int nid, const char* value) {
     X509V3_CTX ctx;
     X509V3_set_ctx_nodb(&ctx);
@@ -2383,6 +2496,7 @@ void add_x509_ext(X509* cert, X509* issuer, int nid, const char* value) {
     }
 }
 
+//! Write an X.509 certificate to disk in PEM format.
 void write_pem_cert(const std::filesystem::path& path, X509* cert) {
     BioPtr bio(BIO_new_file(path.string().c_str(), "wb"), &BIO_free);
     if (!bio || PEM_write_bio_X509(bio.get(), cert) != 1) {
@@ -2390,6 +2504,7 @@ void write_pem_cert(const std::filesystem::path& path, X509* cert) {
     }
 }
 
+//! Write an unencrypted EVP_PKEY private key to disk in PEM format.
 void write_pem_key(const std::filesystem::path& path, EVP_PKEY* key) {
     BioPtr bio(BIO_new_file(path.string().c_str(), "wb"), &BIO_free);
     if (!bio || PEM_write_bio_PrivateKey(bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr) != 1) {
@@ -2397,12 +2512,18 @@ void write_pem_key(const std::filesystem::path& path, EVP_PKEY* key) {
     }
 }
 
+//! Paths to the generated test CA certificate and CA-signed server certificate/key pair.
 struct TestTlsPki {
-    std::filesystem::path ca_cert_path;
-    std::filesystem::path server_cert_path;
-    std::filesystem::path server_key_path;
+    std::filesystem::path ca_cert_path;     //!< PEM path of the self-signed test CA certificate.
+    std::filesystem::path server_cert_path; //!< PEM path of the CA-signed leaf server certificate.
+    std::filesystem::path server_key_path;  //!< PEM path of the leaf server EC P-256 private key.
 };
 
+/*!
+    Generate a minimal two-tier test PKI (EC P-256 CA + CA-signed server leaf
+    certificate with custom CN and Subject Alternative Name) written as PEM
+    files under the provided TempDir.
+*/
 TestTlsPki create_test_tls_pki(const TempDir& dir,
                                const std::string& prefix,
                                const std::string& common_name,
@@ -2452,6 +2573,11 @@ TestTlsPki create_test_tls_pki(const TempDir& dir,
     return out;
 }
 
+/*!
+    Single-threaded loopback HTTPS test server serving a fixed JSON response
+    for up to max_conns TLS connections. Used to verify strict TLS hostname
+    and IP SAN verification in S3MultiBucketShardBackend and ControlClient.
+*/
 class OneShotTlsHttpServer {
 public:
     OneShotTlsHttpServer(const std::filesystem::path& cert_path,
@@ -2475,9 +2601,11 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
+    //! Return the ephemeral loopback TCP port bound by this TLS test server.
     std::uint16_t port() const noexcept { return port_; }
 
 private:
+    //! Accept up to max_conns_ TLS connections and reply with HTTP 200 and response_body_.
     void serve() {
         namespace beast = boost::beast;
         namespace http = beast::http;
@@ -2503,17 +2631,22 @@ private:
         }
     }
 
-    boost::asio::io_context ioc_;
-    boost::asio::ssl::context ssl_ctx_;
-    boost::asio::ip::tcp::acceptor acceptor_;
-    std::string response_body_;
-    int max_conns_;
-    std::uint16_t port_ = 0;
-    std::thread worker_;
+    boost::asio::io_context ioc_;             //!< Boost.Asio I/O context for synchronous accepts.
+    boost::asio::ssl::context ssl_ctx_;       //!< TLS server context loaded with the test cert and key.
+    boost::asio::ip::tcp::acceptor acceptor_; //!< Loopback TCP acceptor bound to an ephemeral port.
+    std::string response_body_;               //!< Static HTTP response body returned to each client.
+    int max_conns_;                           //!< Maximum number of connections served before exiting.
+    std::uint16_t port_ = 0;                  //!< Ephemeral loopback port assigned by the OS.
+    std::thread worker_;                      //!< Background thread executing serve().
 };
 
 } // namespace
 
+//
+// TLS Hostname Verification & Audit Log Hardening
+//
+
+//! Verify that S3 TLS connections reject certificates with mismatched DNS SANs and accept matching IP SANs.
 TEST(S3ShardBackend, TlsRejectsMismatchedServerHostnameAndAcceptsMatchingIp) {
     TempDir dir;
 
@@ -2558,6 +2691,7 @@ TEST(S3ShardBackend, TlsRejectsMismatchedServerHostnameAndAcceptsMatchingIp) {
     }
 }
 
+//! Verify that ControlClient rejects mismatched server certificates on both HTTPS info and WSS control channels.
 TEST(ControlClient, TlsRejectsMismatchedServerHostname) {
     TempDir dir;
     const auto pki = create_test_tls_pki(dir, "ctrl_bad", "attacker.example", "DNS:attacker.example");
@@ -2584,6 +2718,7 @@ TEST(ControlClient, TlsRejectsMismatchedServerHostname) {
     EXPECT_THROW(client.connect_and_authenticate(), std::exception);
 }
 
+//! Verify that auditor_query rejects control characters in tokens/auditor IDs and MetadataIndex escapes audit log fields.
 TEST(VaultHardening, RejectsControlCharactersInAuditorQueryAndEscapesAuditLog) {
     TempDir dir;
     const auto state_dir = dir.file("state");

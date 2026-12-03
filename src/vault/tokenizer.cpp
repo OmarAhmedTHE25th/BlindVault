@@ -1,3 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: src/vault/tokenizer.cpp
+    Purpose: Streaming RFC 4180 CSV parser, deterministic HMAC-SHA256 PII tokenizer with
+             collision resolution, and BVTK encrypted token-store persistence.
+*/
+
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -12,15 +19,21 @@
 
 namespace vault_token {
 
+//
+// Internal CSV Validation & TSV Escaping Helpers
+//
+
 namespace {
 
-constexpr std::uint64_t kMaxCollisionAttempts = 4096;
+constexpr std::uint64_t kMaxCollisionAttempts = 4096; //!< Upper bound on deterministic HMAC collision retries.
 
+//! Log a CSV parsing diagnostic to `stderr` and throw a typed `CsvParseException`.
 [[noreturn]] void log_and_throw_csv_error(ParseError code, const std::string& msg) {
     std::cerr << "[BlindVault CSV Error] " << msg << '\n';
     throw CsvParseException(code, msg);
 }
 
+//! Enforce that a parsed CSV record has exactly `EXPECTED_CSV_COLUMNS` fields.
 void validate_column_count(const std::vector<std::string>& cols,
                            std::size_t record_index,
                            std::size_t start_line,
@@ -34,6 +47,7 @@ void validate_column_count(const std::vector<std::string>& cols,
     }
 }
 
+//! Escape `\`, `\n`, `\r`, and `\t` into a `SecureString` for single-line TSV token persistence.
 void escape_tsv_value_into(vault_crypto::SecureString& out, std::string_view raw) {
     for (char c : raw) {
         switch (c) {
@@ -46,6 +60,7 @@ void escape_tsv_value_into(vault_crypto::SecureString& out, std::string_view raw
     }
 }
 
+//! Reverse `escape_tsv_value_into` into a reusable `SecureString` buffer without heap churn.
 void unescape_tsv_value_into(vault_crypto::SecureString& out, std::string_view escaped) {
     out.clear();
     out.reserve(escaped.size());
@@ -70,6 +85,11 @@ void unescape_tsv_value_into(vault_crypto::SecureString& out, std::string_view e
 
 } // namespace
 
+//
+// Token Format Validation & Streaming RFC 4180 CSV Parser
+//
+
+//! Check whether `sv` matches the exact `TOK_<32-lowercase-hex>` 128-bit token syntax.
 bool is_valid_token_format(std::string_view sv) noexcept {
     if (sv.size() != TOKEN_TOTAL_LEN || sv.rfind("TOK_", 0) != 0) {
         return false;
@@ -83,13 +103,16 @@ bool is_valid_token_format(std::string_view sv) noexcept {
     return true;
 }
 
+//! Construct a streaming CSV parser with configurable field, record, and column DoS limits.
 CsvStreamParser::CsvStreamParser(CsvParserLimits limits)
     : limits_(limits) {}
 
+//! Cleanse any in-flight PII field buffers on parser destruction.
 CsvStreamParser::~CsvStreamParser() {
     cleanse_buffers();
 }
 
+//! Zeroize `current_field_` and `current_record_` with `OPENSSL_cleanse` and reset byte counters.
 void CsvStreamParser::cleanse_buffers() noexcept {
     if (!current_field_.empty()) {
         OPENSSL_cleanse(current_field_.data(), current_field_.size());
@@ -104,6 +127,7 @@ void CsvStreamParser::cleanse_buffers() noexcept {
     current_record_bytes_ = 0;
 }
 
+//! Reset the parser state machine and cleanse all buffered fields for reuse on a new stream.
 void CsvStreamParser::reset() noexcept {
     cleanse_buffers();
     state_ = State::FieldStart;
@@ -113,6 +137,7 @@ void CsvStreamParser::reset() noexcept {
     record_start_line_ = 1;
 }
 
+//! Append a character to `current_field_` while enforcing per-field and per-record size caps.
 void CsvStreamParser::append_field_char(char c) {
     if (current_field_.size() >= limits_.max_field_bytes) {
         std::ostringstream oss;
@@ -134,6 +159,7 @@ void CsvStreamParser::append_field_char(char c) {
     ++current_record_bytes_;
 }
 
+//! Move `current_field_` into `current_record_`, enforcing the maximum column limit.
 void CsvStreamParser::commit_current_field() {
     if (current_record_.size() >= limits_.max_columns) {
         std::ostringstream oss;
@@ -147,6 +173,7 @@ void CsvStreamParser::commit_current_field() {
     current_field_.clear();
 }
 
+//! Deliver the completed record to `on_record` and immediately cleanse the field buffers.
 void CsvStreamParser::emit_current_record(const RecordCallback& on_record) {
     ++record_index_;
     try {
@@ -166,6 +193,12 @@ void CsvStreamParser::emit_current_record(const RecordCallback& on_record) {
     in_record_ = false;
 }
 
+/*!
+ * @brief Feed an arbitrary byte chunk into the RFC 4180 CSV state machine.
+ * @param chunk     Next slice of CSV bytes (may split fields, quotes, or CRLF across chunks).
+ * @param on_record Callback invoked synchronously for each completed record.
+ * @throws CsvParseException on unescaped quotes, trailing chars after closing quotes, or limit violations.
+ */
 void CsvStreamParser::feed(std::string_view chunk, const RecordCallback& on_record) {
     for (std::size_t i = 0; i < chunk.size(); ++i) {
         const char c = chunk[i];
@@ -289,6 +322,7 @@ void CsvStreamParser::feed(std::string_view chunk, const RecordCallback& on_reco
     }
 }
 
+//! Finalize the CSV stream at EOF, emitting any trailing unterminated record or rejecting open quotes.
 void CsvStreamParser::finish(const RecordCallback& on_record) {
     if (state_ == State::QuotedField) {
         std::ostringstream oss;
@@ -309,6 +343,13 @@ void CsvStreamParser::finish(const RecordCallback& on_record) {
     in_record_ = false;
 }
 
+/*!
+ * @brief Stream-parse an entire `std::istream` in fixed-size chunks with RAII buffer cleansing.
+ * @param in         Input CSV stream.
+ * @param on_record  Callback invoked for each parsed record.
+ * @param chunk_size Read buffer size in bytes (defaults to 16 KiB when 0).
+ * @throws CsvParseException on stream I/O failure or malformed CSV syntax.
+ */
 void CsvStreamParser::parse_stream(std::istream& in,
                                    const RecordCallback& on_record,
                                    std::size_t chunk_size) {
@@ -316,8 +357,9 @@ void CsvStreamParser::parse_stream(std::istream& in,
         chunk_size = 16384;
     }
     std::vector<char> buf(chunk_size);
+    //! RAII guard ensuring raw CSV read chunks are zeroed even on parse exceptions.
     struct BufGuard {
-        std::vector<char>& b;
+        std::vector<char>& b; //!< Reference to the chunk read buffer.
         ~BufGuard() {
             if (!b.empty()) {
                 OPENSSL_cleanse(b.data(), b.size());
@@ -340,6 +382,7 @@ void CsvStreamParser::parse_stream(std::istream& in,
     finish(on_record);
 }
 
+//! Parse a single RFC 4180 CSV record into columns, rejecting inputs containing multiple records.
 std::vector<std::string> parse_csv_row(std::string_view record_text) {
     std::vector<std::string> result;
     std::size_t record_count = 0;
@@ -357,8 +400,13 @@ std::vector<std::string> parse_csv_row(std::string_view record_text) {
     return result;
 }
 
+//
+// RFC 4180 CSV Field Escaping & Row Formatting
+//
+
 namespace {
 
+//! Append `field` to `out`, quoting and doubling internal quotes only when RFC 4180 requires it.
 template <typename Buffer>
 void append_escaped_csv_field_impl(Buffer& out, std::string_view field) {
     if (field.find_first_of(",\"\r\n") == std::string_view::npos) {
@@ -375,14 +423,17 @@ void append_escaped_csv_field_impl(Buffer& out, std::string_view field) {
 
 } // namespace
 
+//! Append an RFC 4180-escaped CSV field to a `std::string`.
 void append_escaped_csv_field(std::string& out, std::string_view field) {
     append_escaped_csv_field_impl(out, field);
 }
 
+//! Append an RFC 4180-escaped CSV field to a zeroizing `vault_crypto::SecureString`.
 void append_escaped_csv_field(vault_crypto::SecureString& out, std::string_view field) {
     append_escaped_csv_field_impl(out, field);
 }
 
+//! Return an RFC 4180-escaped copy of `field`.
 std::string escape_csv_field(std::string_view field) {
     std::string out;
     out.reserve(field.size() + 2);
@@ -390,6 +441,7 @@ std::string escape_csv_field(std::string_view field) {
     return out;
 }
 
+//! Format a vector of column values as a single comma-separated RFC 4180 CSV line (without trailing LF).
 std::string format_csv_row(const std::vector<std::string>& cols) {
     std::string out;
     for (std::size_t i = 0; i < cols.size(); ++i) {
@@ -399,6 +451,17 @@ std::string format_csv_row(const std::vector<std::string>& cols) {
     return out;
 }
 
+//
+// TokenVault — Deterministic PII Tokenization & BVTK Persistence
+//
+
+/*!
+ * @brief Construct a TokenVault, derive the KMS pepper if unspecified, and load persisted mappings.
+ * @param storage_path Path to the encrypted `vault_tokens.enc` (BVTK) store.
+ * @param kms          KMS provider for DEK wrapping/unwrapping and pepper derivation.
+ * @param pepper       Optional explicit 32-byte HMAC pepper (all-zero derives from `kms`).
+ * @throws std::runtime_error if `kms` is null, HMAC init fails, or persisted store is corrupted.
+ */
 TokenVault::TokenVault(std::filesystem::path storage_path,
                        std::shared_ptr<vault_kms::KeyManagementProvider> kms,
                        const std::array<uint8_t, 32>& pepper)
@@ -415,6 +478,7 @@ TokenVault::TokenVault(std::filesystem::path storage_path,
     load_unlocked();
 }
 
+//! Release OpenSSL `EVP_MAC` handles and cleanse the in-memory tokenizer pepper.
 TokenVault::~TokenVault() {
     if (hmac_ctx_) {
         EVP_MAC_CTX_free(hmac_ctx_);
@@ -427,6 +491,11 @@ TokenVault::~TokenVault() {
     OPENSSL_cleanse(pepper_.data(), pepper_.size());
 }
 
+/*!
+ * @brief Re-derive the tokenizer pepper from KMS and deterministically re-tokenize all stored PII.
+ * @return Map of `old_token -> new_token` used to update `MetadataIndex` inverted mappings.
+ * @note Entries are sorted by raw value prior to re-tokenization so collision-resolution order is reproducible.
+ */
 std::unordered_map<std::string, std::string> TokenVault::rotate_kms_pepper() {
     std::lock_guard<std::mutex> lock(mutex_);
     std::unordered_map<std::string, std::string> old_to_new;
@@ -456,6 +525,7 @@ std::unordered_map<std::string, std::string> TokenVault::rotate_kms_pepper() {
     return old_to_new;
 }
 
+//! Thread-safely tokenize a single PII string into its deterministic `TOK_<32-hex>` pseudonym.
 std::string TokenVault::tokenize(std::string_view raw_value) {
     if (raw_value.empty()) return "";
 
@@ -463,6 +533,7 @@ std::string TokenVault::tokenize(std::string_view raw_value) {
     return std::string(tokenize_view_unlocked(raw_value));
 }
 
+//! Thread-safely resolve a token back to its original PII string, or `std::nullopt` if unknown.
 std::optional<std::string> TokenVault::detokenize(std::string_view token) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = reverse_map_.find(token);
@@ -470,6 +541,7 @@ std::optional<std::string> TokenVault::detokenize(std::string_view token) const 
     return it->second;
 }
 
+//! Tokenize customer PII fields (`customer_name`, `national_id`, `iban`) and redact `source_ip`.
 TransactionRecord TokenVault::sanitize_record(const TransactionRecord& raw, SanitizeStats* stats) {
     std::lock_guard<std::mutex> lock(mutex_);
     TransactionRecord clean;
@@ -490,6 +562,7 @@ TransactionRecord TokenVault::sanitize_record(const TransactionRecord& raw, Sani
     return clean;
 }
 
+//! Restore original PII fields in a sanitized `TransactionRecord` using `reverse_map_`.
 TransactionRecord TokenVault::rehydrate_record(const TransactionRecord& clean) const {
     std::lock_guard<std::mutex> lock(mutex_);
     TransactionRecord restored = clean;
@@ -499,6 +572,7 @@ TransactionRecord TokenVault::rehydrate_record(const TransactionRecord& clean) c
     return restored;
 }
 
+//! Validate, tokenize, and format one parsed CSV row into `row_out` (caller must hold `mutex_`).
 template <typename RowBuffer>
 void TokenVault::sanitize_record_fields_unlocked(const std::vector<std::string>& cols,
                                                  std::size_t record_index,
@@ -541,6 +615,7 @@ void TokenVault::sanitize_record_fields_unlocked(const std::vector<std::string>&
     }
 }
 
+//! Validate, detokenize, and format one sanitized CSV row into `row_out` (caller must hold `mutex_`).
 template <typename RowBuffer>
 void TokenVault::rehydrate_record_fields_unlocked(const std::vector<std::string>& cols,
                                                   std::size_t record_index,
@@ -571,6 +646,7 @@ void TokenVault::rehydrate_record_fields_unlocked(const std::vector<std::string>
     append_escaped_csv_field(row_out, cols[7]);         row_out.push_back('\n');
 }
 
+//! Sanitize an in-memory CSV batch, flush any newly issued tokens to disk, and return sanitized CSV.
 std::string TokenVault::sanitize_csv_batch(std::string_view csv_text, SanitizeStats* out_stats) {
     std::string out;
     out.reserve(csv_text.size() + csv_text.size() / 4 + 128);
@@ -578,6 +654,7 @@ std::string TokenVault::sanitize_csv_batch(std::string_view csv_text, SanitizeSt
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // Pre-size hash tables from estimated row count to minimize rehashing during large ingests.
         const std::size_t est_entries = (csv_text.size() / 110) * 3 + 64;
         if (forward_map_.bucket_count() < est_entries) {
             forward_map_.reserve(est_entries);
@@ -600,6 +677,7 @@ std::string TokenVault::sanitize_csv_batch(std::string_view csv_text, SanitizeSt
     return out;
 }
 
+//! Stream-sanitize CSV records from `in` to `out` using a cleansing row buffer, then flush the vault.
 void TokenVault::sanitize_csv_stream(std::istream& in,
                                      std::ostream& out,
                                      SanitizeStats* out_stats,
@@ -633,6 +711,7 @@ void TokenVault::sanitize_csv_stream(std::istream& in,
     flush();
 }
 
+//! Rehydrate an in-memory sanitized CSV batch back to original PII values.
 std::string TokenVault::rehydrate_csv_batch(std::string_view sanitized_csv) const {
     std::string out;
     out.reserve(sanitized_csv.size() + sanitized_csv.size() / 4 + 128);
@@ -651,6 +730,7 @@ std::string TokenVault::rehydrate_csv_batch(std::string_view sanitized_csv) cons
     return out;
 }
 
+//! Stream-rehydrate sanitized CSV records from `in` to `out` using a cleansing row buffer.
 void TokenVault::rehydrate_csv_stream(std::istream& in, std::ostream& out) const {
     static constexpr const char kHeader[] =
         "tx_id,timestamp,customer_name,national_id,iban,ip_status,amount_egp,merchant\n";
@@ -678,6 +758,11 @@ void TokenVault::rehydrate_csv_stream(std::istream& in, std::ostream& out) const
     out.flush();
 }
 
+/*!
+ * @brief Encrypt and atomically persist the token mapping table to disk in `BVTK` format.
+ * @note Wire layout: `"BVTK"` (4 B) || `wrapped_dek_hex` (80 B) || `BVL2_GCM(TSV, aad="BVTK:v1")`.
+ *       A fresh per-flush DEK is generated and wrapped via KMS; plaintext and DEK are cleansed immediately.
+ */
 void TokenVault::flush() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!dirty_) return;
@@ -713,11 +798,13 @@ void TokenVault::flush() {
     dirty_ = false;
 }
 
+//! Return the number of distinct PII-to-token mappings currently stored in the vault.
 std::size_t TokenVault::size() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return reverse_map_.size();
 }
 
+//! Initialize or re-key the reusable OpenSSL 3 `EVP_MAC_CTX` for HMAC-SHA256 with `pepper_`.
 void TokenVault::init_hmac_ctx() {
     if (!hmac_alg_) {
         hmac_alg_ = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
@@ -741,6 +828,12 @@ void TokenVault::init_hmac_ctx() {
     }
 }
 
+/*!
+ * @brief Tokenize `raw_value` under `mutex_`, returning a stable `std::string_view` into the map.
+ * @param raw_value Raw PII value (or an already-issued token recognized in `reverse_map_`).
+ * @return View of the canonical `TOK_<32-hex>` token.
+ * @throws std::runtime_error if deterministic collision resolution exceeds `kMaxCollisionAttempts`.
+ */
 std::string_view TokenVault::tokenize_view_unlocked(std::string_view raw_value) {
     if (raw_value.empty()) return {};
 
@@ -776,6 +869,13 @@ std::string_view TokenVault::tokenize_view_unlocked(std::string_view raw_value) 
         "TokenVault: failed to resolve token collision after maximum deterministic attempts");
 }
 
+/*!
+ * @brief Compute a truncated 128-bit HMAC-SHA256 token (`TOK_<32-hex>`) with optional collision domain.
+ * @param input             Raw PII value to hash.
+ * @param collision_attempt 0 for primary token; `>= 1` prepends a domain separator and big-endian counter.
+ * @return 36-character `TOK_<32-hex>` token string.
+ * @throws std::runtime_error on OpenSSL `EVP_MAC` failure.
+ */
 std::string TokenVault::compute_token_unlocked(std::string_view input,
                                                std::uint64_t collision_attempt) const {
     unsigned char digest[EVP_MAX_MD_SIZE];
@@ -824,6 +924,10 @@ std::string TokenVault::compute_token_unlocked(std::string_view input,
     return token;
 }
 
+/*!
+ * @brief Load, authenticate, and decrypt a persisted `BVTK` token store into `forward_map_`/`reverse_map_`.
+ * @throws std::runtime_error if the header is invalid, DEK unwrap/GCM fails, or conflicting tokens exist.
+ */
 void TokenVault::load_unlocked() {
     if (!std::filesystem::exists(storage_path_)) return;
     const auto bytes = vault_crypto::read_bytes_from_file(storage_path_.string());

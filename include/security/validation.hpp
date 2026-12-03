@@ -1,6 +1,10 @@
+/*
+    BlindVault — Zero-Knowledge RegTech Storage Gateway
+    File: include/security/validation.hpp
+    Purpose: Pure, side-effect-free protocol header validation and cross-platform filename sanitization.
+*/
+
 #pragma once
-// Pure input-validation logic: no sockets, no disk, no globals.
-// Keeping it separate from ServerSession is what makes it unit-testable and fuzzable.
 
 #include <array>
 #include <cctype>
@@ -12,21 +16,30 @@
 
 namespace validation {
 
-// 200 (not 255) so that "<name>.part" still fits in the 255-byte limit of most filesystems
+//! Maximum accepted filename length (200 instead of 255 so `<name>.part` stays within 255-byte filesystem limits).
 inline constexpr uint16_t MAX_FILENAME_LEN = 200;
-inline constexpr uint64_t MAX_FILE_SIZE    = 10ULL * 1024 * 1024 * 1024;   // 10 GB
 
-// Judges a METADATA header that arrived from the network (so all numbers are big-endian).
-// Returns READY if it is acceptable, otherwise the reason it was refused.
+//! Default maximum allowed upload size (10 GiB).
+inline constexpr uint64_t MAX_FILE_SIZE    = 10ULL * 1024 * 1024 * 1024;   //!< 10 GiB upload ceiling.
+
+/*!
+ * @brief Validate a wire-format (big-endian) `METADATA` packet header before allocating resources.
+ * @param header Raw `PacketHeader` received from the network in big-endian byte order.
+ * @param max_file_size Maximum permitted file size in bytes (defaults to `MAX_FILE_SIZE`).
+ * @return `AckStatus::READY` if valid, `AckStatus::BAD_REQUEST` for structural/type mismatches,
+ *         or `AckStatus::FILE_TOO_LARGE` if the declared file size exceeds `max_file_size`.
+ */
 inline AckStatus check_metadata_header(const PacketHeader& header,
                                        uint64_t max_file_size = MAX_FILE_SIZE) {
     if (header.msg_type != static_cast<uint8_t>(MessageType::METADATA)) {
         return AckStatus::BAD_REQUEST;
     }
+    // Convert network-order (big-endian) header fields to host byte order before bounds checks
     const uint32_t payload_len  = boost::endian::big_to_native(header.payload_len);
     const uint16_t filename_len = boost::endian::big_to_native(header.filename_len);
     const uint64_t file_size    = boost::endian::big_to_native(header.total_file_size);
 
+    // Payload of a METADATA frame must consist solely of the filename bytes
     if (filename_len == 0 || filename_len > MAX_FILENAME_LEN || payload_len != filename_len) {
         return AckStatus::BAD_REQUEST;
     }
@@ -36,24 +49,30 @@ inline AckStatus check_metadata_header(const PacketHeader& header,
     return AckStatus::READY;
 }
 
-// Accepts only a plain, safe filename. The rules are explicit (not "whatever the local OS
-// thinks a filename is"), so a Linux receiver and a Windows receiver judge names the same way.
+/*!
+ * @brief Validate that a peer-supplied filename is a plain, safe, cross-platform basename.
+ * @param raw Untrusted filename string received in a `METADATA` packet.
+ * @param clean_name Output parameter set to `raw` only when validation succeeds.
+ * @return `true` if `raw` passes all security checks, `false` otherwise.
+ * @note Enforces identical rules on Linux and Windows (rejecting path traversal, control chars,
+ *       NTFS ADS colons, hidden dotfiles, trailing dots/spaces, and Windows DOS device names).
+ */
 inline bool sanitize_file_name(const std::string& raw, std::string& clean_name) {
     if (raw.empty() || raw.size() > MAX_FILENAME_LEN) return false;
 
-    // No control characters (this includes NUL) and none of the characters Windows forbids.
-    // That also rules out every path separator and the ":" used for NTFS hidden streams.
+    // Reject control characters (including NUL) and Windows-forbidden characters, which also
+    // eliminates all path separators ('/', '\\') and ':' used by NTFS alternate data streams.
     constexpr std::string_view forbidden = "<>:\"/\\|?*";
     for (unsigned char c : raw) {
         if (c < 0x20 || c == 0x7F) return false;
         if (forbidden.find(static_cast<char>(c)) != std::string_view::npos) return false;
     }
 
-    // No hidden files (this also kills "." and ".."), and no trailing dot or space,
-    // because Windows silently strips those and the name would change after we checked it.
+    // Reject hidden dotfiles (including "." and "..") and trailing dots/spaces, which Windows
+    // silently strips at open time and would cause the on-disk name to differ from the validated name.
     if (raw.front() == '.' || raw.back() == '.' || raw.back() == ' ') return false;
 
-    // Windows reserved device names, with or without an extension ("con", "NUL.txt", ...)
+    // Reject Windows reserved DOS device names with or without extensions (e.g., "con", "NUL.txt", "COM1 .dat")
     std::string stem = raw.substr(0, raw.find('.'));
     while (!stem.empty() && stem.back() == ' ') stem.pop_back();
     for (char& c : stem) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
